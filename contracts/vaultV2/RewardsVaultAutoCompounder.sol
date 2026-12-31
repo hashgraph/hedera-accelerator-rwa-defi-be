@@ -161,23 +161,7 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         shares = _convertToShares(assets);
         if (shares == 0) revert InvalidAmount();
 
-        // Transfer assets from user to this contract
-        if (!ASSET.transferFrom(msg.sender, address(this), assets)) revert TransferFailed();
-
-        // Approve and deposit into vault
-        IERC20Compat(address(ASSET)).forceApprove(address(VAULT), assets);
-        VAULT.deposit(assets, address(this));
-
-        // Mint autocompounder shares
-        _mint(receiver, shares);
-
-        // Update user info
-        if (userInfo[receiver].depositTimestamp == 0) {
-            userInfo[receiver].depositTimestamp = block.timestamp;
-        }
-        userInfo[receiver].totalDeposited += assets;
-
-        emit Deposit(receiver, assets, shares);
+        _depositAssets(assets, shares, receiver);
     }
 
     /// @notice Withdraws assets from the autocompounder
@@ -205,23 +189,34 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         // Calculate required assets, rounded up in favor of the existing holders
         assets = totalSupply == 0 ? shares : shares.mulDivUp(totalAssets(), totalSupply);
 
+        _depositAssets(assets, shares, receiver);
+    }
+
+    /// @dev Pulls `assets` from the caller into the vault and mints `shares` to `receiver`
+    function _depositAssets(uint256 assets, uint256 shares, address receiver) internal {
         // Transfer assets from user to this contract
         if (!ASSET.transferFrom(msg.sender, address(this), assets)) revert TransferFailed();
-
-        // Approve and deposit into vault
-        IERC20Compat(address(ASSET)).forceApprove(address(VAULT), assets);
-        VAULT.deposit(assets, address(this));
-
-        // Mint autocompounder shares
-        _mint(receiver, shares);
+        _reinvest(assets);
 
         // Update user info
         if (userInfo[receiver].depositTimestamp == 0) {
             userInfo[receiver].depositTimestamp = block.timestamp;
         }
+        _mintDeposit(assets, shares, receiver);
+    }
+
+    /// @dev Mints autocompounder shares for assets that were put into the vault
+    function _mintDeposit(uint256 assets, uint256 shares, address receiver) internal {
+        _mint(receiver, shares);
         userInfo[receiver].totalDeposited += assets;
 
         emit Deposit(receiver, assets, shares);
+    }
+
+    /// @dev Approves and deposits assets held by this contract into the vault
+    function _reinvest(uint256 assets) internal {
+        IERC20Compat(address(ASSET)).forceApprove(address(VAULT), assets);
+        VAULT.deposit(assets, address(this));
     }
 
     /// @notice Redeems exact autocompounder shares
@@ -308,8 +303,7 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
 
         // Reinvest all obtained assets in the vault
         if (totalAssetsToReinvest > 0) {
-            IERC20Compat(address(ASSET)).forceApprove(address(VAULT), totalAssetsToReinvest);
-            VAULT.deposit(totalAssetsToReinvest, address(this));
+            _reinvest(totalAssetsToReinvest);
         }
 
         emit AutoCompound(totalAssetsToReinvest, swapCount);
@@ -376,13 +370,8 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         shares = _convertToShares(assets);
         if (shares == 0) revert InvalidAmount();
 
-        IERC20Compat(address(ASSET)).forceApprove(address(VAULT), assets);
-        VAULT.deposit(assets, address(this));
-
-        _mint(user, shares);
-        userInfo[user].totalDeposited += assets;
-
-        emit Deposit(user, assets, shares);
+        _reinvest(assets);
+        _mintDeposit(assets, shares, user);
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -529,12 +518,7 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     /// @param amount Amount to swap
     /// @return assetsObtained Amount of assets obtained after swap
     function _swapRewardToAsset(address rewardToken, uint256 amount) internal returns (uint256 assetsObtained) {
-        address[] memory path = swapPaths[rewardToken];
-
-        // If no path is configured, try default path via intermediate token
-        if (path.length == 0) {
-            path = _getDefaultSwapPath(rewardToken);
-        }
+        address[] memory path = getSwapPath(rewardToken);
 
         // If still no valid path, skip this token
         if (path.length < 2 || path[path.length - 1] != address(ASSET)) {
@@ -691,10 +675,7 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     /// @param amount Amount to test
     /// @return amountOut Estimated output amount
     function testSwap(address rewardToken, uint256 amount) external view returns (uint256 amountOut) {
-        address[] memory path = swapPaths[rewardToken];
-        if (path.length == 0) {
-            path = _getDefaultSwapPath(rewardToken);
-        }
+        address[] memory path = getSwapPath(rewardToken);
 
         if (path.length < 2) return 0;
 
@@ -705,10 +686,10 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         }
     }
 
-    /// @notice Returns configured swap path for a token
+    /// @notice Returns configured swap path for a token, or the default path if there is none
     /// @param rewardToken Address of reward token
     /// @return path Configured swap path
-    function getSwapPath(address rewardToken) external view returns (address[] memory path) {
+    function getSwapPath(address rewardToken) public view returns (address[] memory path) {
         path = swapPaths[rewardToken];
         if (path.length == 0) {
             path = _getDefaultSwapPath(rewardToken);

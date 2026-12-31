@@ -87,10 +87,13 @@ describe("Audit regressions - platform", function () {
     });
 
     describe("Treasury and governance", function () {
-        async function fixture() {
+        const fixture = () => deployGovernance("ERC20Mock", ["Building", "BLD", 18]);
+        const blockVotesFixture = () => deployGovernance("ERC20BlockVotesMock", []);
+
+        async function deployGovernance(tokenContract: string, tokenArgs: any[]) {
             const [owner, alice, bob, eve, safe1, safe2] = await ethers.getSigners();
             const usdc = await ethers.deployContract("ERC20Mock", ["USDC", "USDC", 6]);
-            const token = await ethers.deployContract("ERC20Mock", ["Building", "BLD", 18]);
+            const token = (await ethers.deployContract(tokenContract, tokenArgs)) as any;
             const other = await ethers.deployContract("ERC20Mock", ["Other", "OTH", 18]);
             const proxy = async (name: string, args: any[]) => {
                 const factory = await ethers.getContractFactory(name);
@@ -157,6 +160,29 @@ describe("Audit regressions - platform", function () {
             ]) {
                 await expect(call()).to.be.revertedWithCustomError(governance, "GovernorInsufficientProposerVotes");
             }
+        });
+
+        it("counts votes of a token that uses block numbers", async function () {
+            const { governance, treasury, usdc, token, alice, bob, eve } = await loadFixture(blockVotesFixture);
+            await usdc.mint(treasury, usd("5000"));
+            const id = await governance.connect(alice).createPaymentProposal.staticCall(usd("900"), eve.address, "pay");
+            await governance.connect(alice).createPaymentProposal(usd("900"), eve.address, "pay");
+
+            // Votes that were bought after the proposal don't count
+            await token.connect(alice).transfer(bob.address, e("400"));
+            await token.connect(bob).delegate(bob.address);
+
+            await time.increase(61);
+            await governance.connect(alice).castVote(id, 1);
+            await governance.connect(bob).castVote(id, 0);
+            const votes = await governance.proposalVotes(id);
+            expect(votes.forVotes).to.equal(e("990"));
+            expect(votes.againstVotes).to.equal(0);
+            expect(await governance.quorum(await governance.proposalSnapshot(id))).to.equal(e("10"));
+
+            await time.increase(3601);
+            await governance.executePaymentProposal(id);
+            expect(await usdc.balanceOf(eve.address)).to.equal(usd("900"));
         });
 
         it("respects the proposer suffix of a description", async function () {

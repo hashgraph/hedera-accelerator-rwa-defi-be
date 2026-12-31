@@ -50,27 +50,12 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
     }
 
     function createTextProposal(ProposalLevel /*level*/, string memory description) public returns(uint256 proposalId) {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
         // TODO: decide between multisig vote proposal or governor proposal giving the level
         // Multisig
         // GovernorVote
-        
-        // Empty arrays mean no executable actions are attached.
-        address[] memory targets = new address[](1);
-        uint256[] memory values = new uint256[](1);
-        bytes[] memory calldatas = new bytes[](1);
 
-        targets[0] = address(0);
-        values[0] = 0 ether;
-        calldatas[0] = new bytes(0x0);
-
-        proposalId = propose(targets, values, calldatas, description);
-
-        $.proposals[proposalId].exists = true;
-        $.proposals[proposalId].proposalType = ProposalType.Text;
-        $.proposals[proposalId].descriptionHash = keccak256(bytes(description));
-
-        emit ProposalDefined(proposalId, ProposalType.Text, ProposalLevel.GovernorVote, msg.sender, address(0), 0);
+        // The empty call means no executable action is attached.
+        return _createProposal(ProposalType.Text, address(0), 0, description);
     }
 
     function createPaymentProposal(uint256 amount, address to, string memory description) public returns (uint256 proposalId) {
@@ -82,40 +67,11 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
             return _createMultisigPaymentProposal(amount, to, description);
         } else {
             // Create DAO proposal
-            return _createDaoPaymentProposal(amount, to, description);
+            return _createProposal(ProposalType.Payment, to, amount, description);
         }
     }
 
-    function _createDaoPaymentProposal(uint256 amount, address to, string memory description) internal returns (uint256 proposalId) {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        address[] memory _treasury = new address[](1);
-        _treasury[0] = $.treasury;
-
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
-
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "makePayment(address,uint256)",
-            to,
-            amount
-        );
-
-        proposalId = propose(_treasury, _values, _calldata, description);
-
-        $.proposals[proposalId].exists = true;
-        $.proposals[proposalId].proposalType = ProposalType.Payment;
-        $.proposals[proposalId].to = to;
-        $.proposals[proposalId].amount = amount;
-        $.proposals[proposalId].descriptionHash = keccak256(bytes(description));
-        
-        emit ProposalDefined(proposalId, ProposalType.Payment, ProposalLevel.GovernorVote, msg.sender, to, amount);
-    }
-
     function _createMultisigPaymentProposal(uint256 amount, address to, string memory description) internal returns (uint256 proposalId) {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-        
         _checkProposalThreshold();
 
         // Generate a unique proposal ID for multisig proposals
@@ -127,115 +83,101 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
             description
         )));
 
-        $.proposals[proposalId].exists = true;
-        $.proposals[proposalId].proposalType = ProposalType.Payment;
-        $.proposals[proposalId].to = to;
-        $.proposals[proposalId].amount = amount;
-        $.proposals[proposalId].descriptionHash = keccak256(bytes(description));
-        $.proposals[proposalId].isMultisig = true;
-        
-        emit ProposalDefined(proposalId, ProposalType.Payment, ProposalLevel.MultisigVote, msg.sender, to, amount);
+        _storeProposal(proposalId, ProposalType.Payment, ProposalLevel.MultisigVote, to, amount, description);
     }
 
     function createChangeReserveProposal(uint256 amount, string memory description) public returns (uint256 proposalId) {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        address[] memory _treasury = new address[](1);
-        _treasury[0] = $.treasury;
-
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
-
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "setReserveAmount(uint256)",
-            amount
-        );
-
-        proposalId = propose(_treasury, _values, _calldata, description);
-
-        $.proposals[proposalId].exists = true;
-        $.proposals[proposalId].proposalType = ProposalType.ChangeReserve;
-        $.proposals[proposalId].amount = amount;
-        $.proposals[proposalId].descriptionHash = keccak256(bytes(description));
-        
-        emit ProposalDefined(proposalId, ProposalType.ChangeReserve, ProposalLevel.GovernorVote, msg.sender, address(0), amount);
+        return _createProposal(ProposalType.ChangeReserve, address(0), amount, description);
     }
 
     function createAddAuditorProposal(address auditor, string memory description) public returns (uint256 proposalId) {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-        require(auditor != address(0), "BuildingGovernance: Invalid auditor address");
-
-        address[] memory _auditRegistry = new address[](1);
-        _auditRegistry[0] = $.auditRegistry;
-
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
-
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "addAuditor(address)",
-            auditor
-        );
-
-        proposalId = propose(_auditRegistry, _values, _calldata, description);
-
-        $.proposals[proposalId].exists = true;
-        $.proposals[proposalId].proposalType = ProposalType.AddAuditor;
-        $.proposals[proposalId].to = auditor;
-        $.proposals[proposalId].descriptionHash = keccak256(bytes(description));
-        
-        emit ProposalDefined(proposalId, ProposalType.AddAuditor, ProposalLevel.GovernorVote, msg.sender, auditor, 0);
+        return _createAuditorProposal(ProposalType.AddAuditor, auditor, description);
     }
 
     function createRemoveAuditorProposal(address auditor, string memory description) public returns (uint256 proposalId) {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
+        return _createAuditorProposal(ProposalType.RemoveAuditor, auditor, description);
+    }
+
+    function _createAuditorProposal(ProposalType proposalType, address auditor, string memory description) internal returns (uint256) {
         require(auditor != address(0), "BuildingGovernance: Invalid auditor address");
+        return _createProposal(proposalType, auditor, 0, description);
+    }
 
-        address[] memory _auditRegistry = new address[](1);
-        _auditRegistry[0] = $.auditRegistry;
+    // Creates a proposal that is decided by the token holders
+    function _createProposal(ProposalType proposalType, address to, uint256 amount, string memory description) internal returns (uint256 proposalId) {
+        (address[] memory targets, uint256[] memory values, bytes[] memory calldatas) = _proposalCall(proposalType, to, amount);
+        proposalId = propose(targets, values, calldatas, description);
+        _storeProposal(proposalId, proposalType, ProposalLevel.GovernorVote, to, amount, description);
+    }
 
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
+    function _storeProposal(
+        uint256 proposalId,
+        ProposalType proposalType,
+        ProposalLevel level,
+        address to,
+        uint256 amount,
+        string memory description
+    ) internal {
+        _getBuildingGovernanceStorage().proposals[proposalId] = ProposalData({
+            exists: true,
+            proposalType: proposalType,
+            to: to,
+            amount: amount,
+            descriptionHash: keccak256(bytes(description)),
+            isMultisig: level == ProposalLevel.MultisigVote
+        });
 
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "removeAuditor(address)",
-            auditor
-        );
+        emit ProposalDefined(proposalId, proposalType, level, msg.sender, to, amount);
+    }
 
-        proposalId = propose(_auditRegistry, _values, _calldata, description);
+    // The call a proposal executes. It must be the same on creation and execution, the proposal ID depends on it.
+    function _proposalCall(ProposalType proposalType, address to, uint256 amount) internal view returns (
+        address[] memory targets,
+        uint256[] memory values,
+        bytes[] memory calldatas
+    ) {
+        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
+        targets = new address[](1);
+        values = new uint256[](1);
+        calldatas = new bytes[](1);
 
-        $.proposals[proposalId].exists = true;
-        $.proposals[proposalId].proposalType = ProposalType.RemoveAuditor;
-        $.proposals[proposalId].to = auditor;
-        $.proposals[proposalId].descriptionHash = keccak256(bytes(description));
-        
-        emit ProposalDefined(proposalId, ProposalType.RemoveAuditor, ProposalLevel.GovernorVote, msg.sender, auditor, 0);
+        if (proposalType == ProposalType.Payment) {
+            targets[0] = $.treasury;
+            calldatas[0] = _paymentCall(to, amount);
+        } else if (proposalType == ProposalType.ChangeReserve) {
+            targets[0] = $.treasury;
+            calldatas[0] = abi.encodeWithSignature("setReserveAmount(uint256)", amount);
+        } else if (proposalType != ProposalType.Text) {
+            targets[0] = $.auditRegistry;
+            calldatas[0] = abi.encodeWithSignature(
+                proposalType == ProposalType.AddAuditor ? "addAuditor(address)" : "removeAuditor(address)",
+                to
+            );
+        }
+    }
+
+    function _paymentCall(address to, uint256 amount) internal pure returns (bytes memory) {
+        return abi.encodeWithSignature("makePayment(address,uint256)", to, amount);
+    }
+
+    // Returns the proposal after checking that it exists and has the expected type
+    function _getProposal(uint256 proposalId, ProposalType proposalType) internal view returns (ProposalData storage proposal) {
+        proposal = _getBuildingGovernanceStorage().proposals[proposalId];
+        require(proposal.exists, "BuildingGovernance: invalid proposal ID");
+        require(proposal.proposalType == proposalType, "BuildingGovernance: invalid proposal type");
+    }
+
+    function _executeProposal(uint256 proposalId, ProposalType proposalType) internal {
+        ProposalData storage proposal = _getProposal(proposalId, proposalType);
+        require(!proposal.isMultisig, "BuildingGovernance: use executeMultisigPaymentProposal for multisig proposals");
+
+        (address[] memory targets, uint256[] memory values, bytes[] memory calldatas) =
+            _proposalCall(proposalType, proposal.to, proposal.amount);
+        execute(targets, values, calldatas, proposal.descriptionHash);
     }
 
     function executePaymentProposal(uint256 proposalId) external {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        require($.proposals[proposalId].exists, "BuildingGovernance: invalid proposal ID");
-        require($.proposals[proposalId].proposalType == ProposalType.Payment, "BuildingGovernance: invalid proposal type");
-        require(!$.proposals[proposalId].isMultisig, "BuildingGovernance: use executeMultisigPaymentProposal for multisig proposals");
-
-
-        address[] memory _treasury = new address[](1);
-        _treasury[0] = $.treasury;
-
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
-
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "makePayment(address,uint256)",
-            $.proposals[proposalId].to,
-            $.proposals[proposalId].amount
-        );
-
-        execute(_treasury, _values, _calldata, $.proposals[proposalId].descriptionHash);
+        _executeProposal(proposalId, ProposalType.Payment);
     }
 
     function executeMultisigPaymentProposal(
@@ -243,24 +185,16 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         bytes calldata signatures
     ) external {
         BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
+        ProposalData storage proposal = _getProposal(proposalId, ProposalType.Payment);
 
-        require($.proposals[proposalId].exists, "BuildingGovernance: invalid proposal ID");
-        require($.proposals[proposalId].proposalType == ProposalType.Payment, "BuildingGovernance: invalid proposal type");
-        require($.proposals[proposalId].isMultisig, "BuildingGovernance: not a multisig proposal");
+        require(proposal.isMultisig, "BuildingGovernance: not a multisig proposal");
         require($.safeAddress != address(0), "BuildingGovernance: safe address not set");
-
-        // Prepare the transaction data for the Safe
-        bytes memory safeData = abi.encodeWithSignature(
-            "makePayment(address,uint256)",
-            $.proposals[proposalId].to,
-            $.proposals[proposalId].amount
-        );
 
         // Execute the transaction through the Safe
         bool success = ISafe($.safeAddress).execTransaction(
             $.treasury,           // to
             0,                    // value
-            safeData,             // data
+            _paymentCall(proposal.to, proposal.amount), // data
             0,                    // operation (0 = call)
             0,                    // safeTxGas (0 = use default)
             0,                    // baseGas (0 = use default)
@@ -272,87 +206,23 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
 
         require(success, "BuildingGovernance: multisig execution failed");
         
-        emit MultisigProposalExecuted(proposalId, $.safeAddress, $.proposals[proposalId].to, $.proposals[proposalId].amount);
+        emit MultisigProposalExecuted(proposalId, $.safeAddress, proposal.to, proposal.amount);
     }
 
     function executeTextProposal(uint256 proposalId) external {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        require($.proposals[proposalId].exists, "BuildingGovernance: invalid proposal ID");
-        require($.proposals[proposalId].proposalType == ProposalType.Text , "BuildingGovernance: invalid proposal type");
-
-        address[] memory targets = new address[](1);
-        uint256[] memory values = new uint256[](1);
-        bytes[] memory calldatas = new bytes[](1);
-
-        targets[0] = address(0);
-        values[0] = 0 ether;
-        calldatas[0] = new bytes(0x0);
-
-        execute(targets, values, calldatas, $.proposals[proposalId].descriptionHash);
+        _executeProposal(proposalId, ProposalType.Text);
     }
 
     function executeChangeReserveProposal(uint256 proposalId) external {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        require($.proposals[proposalId].exists, "BuildingGovernance: invalid proposal ID");
-        require($.proposals[proposalId].proposalType == ProposalType.ChangeReserve , "BuildingGovernance: invalid proposal type");
-
-        address[] memory targets = new address[](1);
-        targets[0] = $.treasury;
-
-        uint256[] memory values = new uint256[](1);
-        values[0] = 0;
-
-        bytes[] memory calldatas = new bytes[](1);
-        calldatas[0] = abi.encodeWithSignature(
-            "setReserveAmount(uint256)",
-            $.proposals[proposalId].amount
-        );
-
-        execute(targets, values, calldatas, $.proposals[proposalId].descriptionHash);
+        _executeProposal(proposalId, ProposalType.ChangeReserve);
     }
 
     function executeAddAuditorProposal(uint256 proposalId) external {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        require($.proposals[proposalId].exists, "BuildingGovernance: invalid proposal ID");
-        require($.proposals[proposalId].proposalType == ProposalType.AddAuditor, "BuildingGovernance: invalid proposal type");
-
-        address[] memory _auditRegistry = new address[](1);
-        _auditRegistry[0] = $.auditRegistry;
-
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
-
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "addAuditor(address)",
-            $.proposals[proposalId].to
-        );
-
-        execute(_auditRegistry, _values, _calldata, $.proposals[proposalId].descriptionHash);
+        _executeProposal(proposalId, ProposalType.AddAuditor);
     }
 
     function executeRemoveAuditorProposal(uint256 proposalId) external {
-        BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
-
-        require($.proposals[proposalId].exists, "BuildingGovernance: invalid proposal ID");
-        require($.proposals[proposalId].proposalType == ProposalType.RemoveAuditor, "BuildingGovernance: invalid proposal type");
-
-        address[] memory _auditRegistry = new address[](1);
-        _auditRegistry[0] = $.auditRegistry;
-
-        uint256[] memory _values = new uint256[](1);
-        _values[0] = 0;
-
-        bytes[] memory _calldata = new bytes[](1);
-        _calldata[0] = abi.encodeWithSignature(
-            "removeAuditor(address)",
-            $.proposals[proposalId].to
-        );
-
-        execute(_auditRegistry, _values, _calldata, $.proposals[proposalId].descriptionHash);
+        _executeProposal(proposalId, ProposalType.RemoveAuditor);
     }
 
     function votingDelay() public pure override returns (uint256) {
@@ -369,8 +239,8 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         return threshold == 0 ? 1 : threshold;
     }
 
-    // Checks the current votes of the proposer. The Governor would check the past votes, but on
-    // Hedera that lookup can fail and `_getVotes` then returns 0, which would lock everybody out.
+    // Checks the current votes of the proposer. The Governor would check the votes one second ago,
+    // which a token that counts in blocks can't look up.
     function _checkProposalThreshold() internal view {
         uint256 votes = token().getVotes(msg.sender);
         uint256 threshold = proposalThreshold();
@@ -390,19 +260,29 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         return _propose(targets, values, calldatas, description, msg.sender);
     }
 
-    // Override _getVotes to handle Hedera's timestamp-based clock issues
-    // This prevents "ERC20Votes: future lookup" errors by catching the error
-    // and returning 0 votes instead
+    // Looks the votes up on the token's own clock. A failing lookup must revert: counting it as
+    // 0 votes would use up the vote of the account without any effect.
     function _getVotes(
         address account,
         uint256 timepoint,
         bytes memory params
     ) internal view virtual override(GovernorUpgradeable, GovernorVotesUpgradeable) returns (uint256) {
-        try IVotes(address(token())).getPastVotes(account, timepoint) returns (uint256 votes) {
-            return votes;
-        } catch {
-            return 0;
+        return super._getVotes(account, _tokenTimepoint(timepoint), params);
+    }
+
+    // The Governor runs on timestamps, but the token may count in blocks. The block of the snapshot
+    // isn't known yet, so the votes are then taken at the creation of the proposal.
+    function _storeTokenTimepoint(uint256 snapshot) internal {
+        uint256 tokenClock = token().clock();
+        if (tokenClock != block.timestamp) {
+            _getBuildingGovernanceStorage().tokenTimepoints[snapshot] = tokenClock;
         }
+    }
+
+    // Translates a proposal snapshot into the clock of the token
+    function _tokenTimepoint(uint256 timepoint) internal view returns (uint256) {
+        uint256 tokenTimepoint = _getBuildingGovernanceStorage().tokenTimepoints[timepoint];
+        return tokenTimepoint == 0 ? timepoint : tokenTimepoint;
     }
 
     // Override _propose function to user block.timestamp in order to work on hedera
@@ -430,6 +310,8 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         proposal.proposer = proposer;
         proposal.voteStart = SafeCast.toUint48(snapshot);
         proposal.voteDuration = SafeCast.toUint32(duration);
+
+        _storeTokenTimepoint(snapshot);
 
         emit ProposalCreated(
             proposalId,
@@ -464,13 +346,13 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
 
     // The following functions are overrides required by Solidity.
 
-    function quorum(uint256 blockNumber)
+    function quorum(uint256 timepoint)
         public
         view
         override(GovernorUpgradeable, GovernorVotesQuorumFractionUpgradeable)
         returns (uint256)
     {
-        return super.quorum(blockNumber);
+        return (token().getPastTotalSupply(_tokenTimepoint(timepoint)) * quorumNumerator(timepoint)) / quorumDenominator();
     }
 
 

@@ -9,6 +9,9 @@ abstract contract BuildingGovernanceStorage {
         address safeAddress;           // Gnosis Safe address for multisig
         uint256 multisigThreshold;     // Amount threshold for multisig vs DAO
         mapping (uint256 => ProposalData) proposals;
+        // Proposal snapshot (timestamp) => the matching timepoint on the token's own clock.
+        // Only set for tokens that don't count in timestamps, e.g. ATS tokens count in blocks.
+        mapping (uint256 => uint256) tokenTimepoints;
     }
 
     struct ProposalData {
