@@ -350,6 +350,66 @@ describe('BuildingFactory', () => {
     })
   });
 
+  describe('input validation', () => {
+    const newDetails = (overrides = {}) => ({
+      tokenURI: 'ipfs://uri',
+      tokenName: 'Token',
+      tokenSymbol: 'TKN',
+      tokenDecimals: 18n,
+      tokenMintAmount: ethers.parseEther('1000'),
+      treasuryNPercent: 2000n,
+      treasuryReserveAmount: ethers.parseEther('1000'),
+      governanceName: 'Governance',
+      vaultShareTokenName: 'Vault',
+      vaultShareTokenSymbol: 'VTS',
+      vaultFeeReceiver: ethers.ZeroAddress,
+      vaultFeeToken: ethers.ZeroAddress,
+      vaultFeePercentage: 0,
+      vaultCliff: 0n,
+      vaultUnlockDuration: 0n,
+      aTokenName: 'AC',
+      aTokenSymbol: 'AC',
+      ...overrides,
+    });
+
+    it('should reject zero amounts', async () => {
+      const { buildingFactory } = await loadFixture(deployFixture);
+
+      await expect(buildingFactory.newBuilding(newDetails({ tokenMintAmount: 0n })))
+        .to.be.revertedWith('BuildingFactory: zero mint amount');
+      await expect(buildingFactory.newBuilding(newDetails({ treasuryReserveAmount: 0n })))
+        .to.be.revertedWith('BuildingFactory: zero reserve amount');
+    });
+
+    it('should reject zero addresses on initialize', async () => {
+      const { buildingFactory, buildingFactoryBeacon, owner } = await loadFixture(deployFixture);
+      const keys = [
+        'nft', 'uniswapRouter', 'uniswapFactory', 'identityFactory', 'trexFactory',
+        'usdc', 'buildingBeacon', 'treasuryBeacon', 'governanceBeacon', 'upkeeper',
+      ];
+      const beacon = await buildingFactoryBeacon.getAddress();
+      const proxyFactory = await ethers.getContractFactory(
+        '@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol:BeaconProxy',
+      );
+
+      for (const missing of keys) {
+        const init = Object.fromEntries(keys.map((key) => [key, key === missing ? ethers.ZeroAddress : owner.address]));
+        const data = buildingFactory.interface.encodeFunctionData('initialize', [init as any]);
+        await expect(proxyFactory.deploy(beacon, data)).to.be.revertedWith('BuildingFactory: zero address');
+      }
+    });
+
+    it('should paginate with an unlimited page size', async () => {
+      const { buildingFactory } = await loadFixture(deployFixture);
+      await buildingFactory.newBuilding(newDetails({ tokenName: 'A' }));
+      await buildingFactory.newBuilding(newDetails({ tokenName: 'B' }));
+
+      expect(await buildingFactory.getBuildingsPaginated(1, ethers.MaxUint256)).to.have.length(1);
+      expect(await buildingFactory.getBuildingsPaginated(0, 1)).to.have.length(1);
+      expect(await buildingFactory.getBuildingsPaginated(2, 1)).to.have.length(0);
+    });
+  });
+
   describe('.configNewBuilding()', () => {
     it ('should revert if building is not found', async () => {
       const { buildingFactory } = await loadFixture(deployFixture);

@@ -203,7 +203,7 @@
 
 */
 
-pragma solidity ^0.8.17;
+pragma solidity 0.8.24;
 
 // SPDX-License-Identifier: BSD-3-Clause-Attribution
 

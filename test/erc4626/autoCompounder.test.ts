@@ -269,7 +269,8 @@ describe("AutoCompounder", function () {
             ).to.changeTokenBalance(
                 rewardToken,
                 owner.address,
-                4999999999999999999999999n
+                // Rounded down once per share accumulator (vault and autocompounder)
+                4999999999999999999999998n
             );
         });
 
@@ -333,7 +334,8 @@ describe("AutoCompounder", function () {
             ).to.changeTokenBalance(
                 rewardToken,
                 owner.address,
-                4999999999999999999999999n
+                // Rounded down once per share accumulator (vault and autocompounder)
+                4999999999999999999999998n
             );
         });
 
@@ -418,7 +420,7 @@ describe("AutoCompounder", function () {
         it("2 deposits, 2 reinvests", async function () {
             const { autoCompounder, vault, uniswapV2Router02, stakingToken, rewardToken, owner, staker } = await loadFixture(deployFixtureBasic);
             const ownerAmountToDeposit = ethers.parseUnits("10", 18);
-            const stakerAmountToDeposit = 112412;
+            const stakerAmountToDeposit = ethers.parseUnits("1", 18);
             const rewardAmount = ethers.parseUnits("5000000", 18);
 
             const latestBlock = await ethers.provider.getBlock("latest");
@@ -573,9 +575,14 @@ describe("AutoCompounder", function () {
 
             console.log("AC Reward after staker claim: ", await vaultBasic.getUserReward(autoCompounder.target, rewardToken.target));
 
-            const ownerClaimReinvestTx = await autoCompounder.claim();
+            // What's left is reserved for the owner and can't be reinvested for everybody...
+            await expect(
+                autoCompounder.connect(staker).claim()
+            ).to.be.revertedWithCustomError(autoCompounder, "InsufficientReward");
 
-            console.log("Claim Tx", ownerClaimReinvestTx.hash);
+            // ...but the owner can reinvest it for themselves
+            const ownerCompoundTx = await autoCompounder.compoundUserReward();
+            expect(await autoCompounder.getPendingReward(owner.address)).to.be.eq(0);
 
             await rewardToken.approve(vaultBasic.target, rewardAmount);
             await vaultBasic.addReward(rewardToken.target, rewardAmount);
@@ -583,8 +590,8 @@ describe("AutoCompounder", function () {
             console.log("AC Reward after reinvest: ", await vaultBasic.getUserReward(autoCompounder.target, rewardToken.target));
 
             await expect(
-                ownerClaimReinvestTx
-            ).to.emit(autoCompounder, "Claim");
+                ownerCompoundTx
+            ).to.emit(autoCompounder, "Deposit");
         });
     });
 });

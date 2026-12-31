@@ -34,8 +34,8 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
     // Precision factor
     uint256 private constant PRECISION = 1e18;
 
-    // Min reward to perform claim & reinvest
-    uint256 internal constant MIN_REWARD = 10e6; // 10$
+    /// @notice Minimum amount of underlying asset to perform claim & reinvest, configurable by the owner
+    uint256 public minReward = 10e6;
 
     // Vault
     IERC4626 private immutable _vault;
@@ -65,6 +65,12 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
 
     // Settled-but-unclaimed reward owed to a user, denominated in USDC.
     mapping(address => uint256) internal _userPendingReward;
+
+    // USDC held here that is owed to individual users and must not be reinvested for everybody.
+    uint256 internal _reservedReward;
+
+    event MinRewardUpdated(uint256 oldMinReward, uint256 newMinReward);
+    event RewardSwapFailed(address indexed rewardToken, uint256 amount, bytes reason);
 
     /**
      * @dev Initializes contract with passed parameters.
@@ -121,18 +127,16 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
 
         address sender = _msgSender();
 
+        // Reinvest rewards already earned by the current holders before the new deposit is priced
+        if (totalSupply() > 0) _compound(0);
+
         // Calculate aToken amount to mint using exchange rate
         amountToMint = assets.mulDivDown(exchangeRate(), PRECISION);
+        require(amountToMint != 0, "AutoCompounder: Invalid assets amount");
 
         IERC20(asset()).safeTransferFrom(sender, address(this), assets);
 
-        IERC20(asset()).approve(vault(), assets);
-
-        // Perform deposit request at first if it's ERC7540
-        if (isAsync) IERC7540(vault()).requestDeposit(assets, address(this), address(this));
-
-        // Deposit underlying
-        _vault.deposit(assets, address(this));
+        _depositToVault(assets);
 
         // Mint and transfer aToken
         _mint(receiver, amountToMint);
@@ -174,62 +178,117 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
      * @inheritdoc IAutoCompounder
      */
     function claim() external {
+        uint256 reinvested = _compound(minReward);
+        if (reinvested == 0) revert InsufficientReward(reinvested);
+    }
+
+    /**
+     * @dev Reinvests the USDC reserved for the caller and mints the matching aTokens to the
+     *      caller. Rewards get reserved as soon as any holder claims, see `_harvestVaultRewards`.
+     */
+    function compoundUserReward() external returns (uint256 amountToMint) {
+        address sender = _msgSender();
+
+        // Same as in `deposit`: the new aTokens must not take part in rewards earned before
+        _compound(0);
+        _settleUserReward(sender);
+
+        uint256 userReward = _userPendingReward[sender];
+        uint256 assets = userReward == 0 ? 0 : _swapToAsset(usdc(), userReward);
+        amountToMint = assets.mulDivDown(exchangeRate(), PRECISION);
+        if (amountToMint == 0) revert InsufficientReward(assets);
+
+        _userPendingReward[sender] = 0;
+        _reservedReward -= userReward;
+
+        _depositToVault(assets);
+        _mint(sender, amountToMint);
+
+        emit Deposit(address(this), sender, assets, amountToMint);
+    }
+
+    /**
+     * @dev Claims, swaps and reinvests all rewards that are not reserved for individual users.
+     *
+     * @param minAssets The amount below which the call reverts.
+     * @return totalAssetsToReinvest The reinvested amount of underlying asset.
+     */
+    function _compound(uint256 minAssets) internal returns (uint256 totalAssetsToReinvest) {
         IRewards vaultRewards = IRewards(vault());
         address[] memory rewardTokens = vaultRewards.getRewardTokens();
-        require(rewardTokens.length != 0, "AutoCompounder: No reward tokens");
+        if (rewardTokens.length == 0) {
+            require(minAssets == 0, "AutoCompounder: No reward tokens");
+            return 0;
+        }
 
         // Claim every reward token registered in the vault
         vaultRewards.claimAllReward(0, address(this));
 
-        address _asset = asset();
-        address _usdcAddr = usdc();
-        uint256 totalAssetsToReinvest;
-
         for (uint256 i = 0; i < rewardTokens.length; i++) {
-            address rewardToken = rewardTokens[i];
-            uint256 balance = IERC20(rewardToken).balanceOf(address(this));
+            uint256 balance = IERC20(rewardTokens[i]).balanceOf(address(this));
+            if (rewardTokens[i] == usdc()) balance -= _reservedReward;
 
-            if (balance == 0) continue;
-
-            if (rewardToken == _asset) {
-                totalAssetsToReinvest += balance;
-                continue;
-            }
-
-            // Build a swap path. USDC has a direct path; other tokens route via USDC.
-            address[] memory path;
-            if (rewardToken == _usdcAddr) {
-                path = _path;
-            } else {
-                path = new address[](3);
-                path[0] = rewardToken;
-                path[1] = _usdcAddr;
-                path[2] = _asset;
-            }
-
-            IERC20(rewardToken).approve(uniswapV2Router(), balance);
-            try
-                _uniswapV2Router.swapExactTokensForTokens(
-                    balance,
-                    0,
-                    path,
-                    address(this),
-                    block.timestamp + 300
-                )
-            returns (uint256[] memory amounts) {
-                totalAssetsToReinvest += amounts[amounts.length - 1];
-            } catch {
-                // Revoke approval and skip; tokens stay claimable on next attempt
-                IERC20(rewardToken).approve(uniswapV2Router(), 0);
-            }
+            if (balance > 0) _swapToAsset(rewardTokens[i], balance);
         }
 
-        if (totalAssetsToReinvest < MIN_REWARD) revert InsufficientReward(totalAssetsToReinvest);
+        // Includes leftovers of earlier rounds that were too small for a single vault share
+        totalAssetsToReinvest = IERC20(asset()).balanceOf(address(this));
 
-        IERC20(_asset).approve(vault(), totalAssetsToReinvest);
-        _vault.deposit(totalAssetsToReinvest, address(this));
+        if (totalAssetsToReinvest < minAssets) revert InsufficientReward(totalAssetsToReinvest);
+        if (_vault.convertToShares(totalAssetsToReinvest) == 0) return 0;
+
+        _depositToVault(totalAssetsToReinvest);
 
         emit Claim(totalAssetsToReinvest);
+    }
+
+    /**
+     * @dev Swaps a reward token to the underlying asset. USDC has a direct path; other tokens
+     *      route via USDC. On failure the tokens stay here for the next attempt.
+     */
+    function _swapToAsset(address rewardToken, uint256 amount) internal returns (uint256) {
+        if (rewardToken == asset()) return amount;
+
+        address[] memory path;
+        if (rewardToken == usdc()) {
+            path = _path;
+        } else {
+            path = new address[](3);
+            path[0] = rewardToken;
+            path[1] = usdc();
+            path[2] = asset();
+        }
+
+        IERC20(rewardToken).forceApprove(uniswapV2Router(), amount);
+        try
+            _uniswapV2Router.swapExactTokensForTokens(amount, 0, path, address(this), block.timestamp + 300)
+        returns (uint256[] memory amounts) {
+            return amounts[amounts.length - 1];
+        } catch (bytes memory reason) {
+            IERC20(rewardToken).forceApprove(uniswapV2Router(), 0);
+            emit RewardSwapFailed(rewardToken, amount, reason);
+            return 0;
+        }
+    }
+
+    /**
+     * @dev Deposits underlying assets held by this contract into the vault.
+     */
+    function _depositToVault(uint256 assets) internal {
+        IERC20(asset()).forceApprove(vault(), assets);
+
+        // Perform deposit request at first if it's ERC7540
+        if (isAsync) IERC7540(vault()).requestDeposit(assets, address(this), address(this));
+
+        _vault.deposit(assets, address(this));
+    }
+
+    /**
+     * @dev Sets the minimum amount of underlying asset required for a reinvest.
+     */
+    function setMinReward(uint256 newMinReward) external onlyOwner {
+        emit MinRewardUpdated(minReward, newMinReward);
+        minReward = newMinReward;
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -256,7 +315,10 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
         uint256 received = IERC20(usdc()).balanceOf(address(this)) - balanceBefore;
 
         if (received > 0) {
-            _accRewardPerShare += (received * PRECISION) / supply;
+            uint256 perShare = received.mulDivDown(PRECISION, supply);
+            _accRewardPerShare += perShare;
+            // Rounded up (never above `received`) so the reserve always covers the sum of all claims
+            _reservedReward += perShare.mulDivUp(supply, PRECISION);
         }
     }
 
@@ -292,6 +354,7 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
         if (userReward == 0) return;
 
         _userPendingReward[sender] = 0;
+        _reservedReward -= userReward;
         IERC20(usdc()).safeTransfer(receiver, userReward);
 
         emit UserClaimedReward(sender, receiver, userReward);
@@ -337,10 +400,14 @@ contract AutoCompounder is IAutoCompounder, ERC20, ERC20Permit, Ownable, ERC165 
      * @inheritdoc IAutoCompounder
      */
     function exchangeRate() public view override returns (uint256) {
-        uint256 vTotalSupply = _vault.totalSupply();
+        // Only the vault shares owned by this contract back the aTokens. For async vaults this
+        // includes shares in escrow for a redemption that has been requested but not claimed yet.
+        uint256 vaultShares = _vault.balanceOf(address(this));
+        if (isAsync) vaultShares += _vault.maxRedeem(address(this));
         uint256 aTotalSupply = totalSupply();
 
-        return aTotalSupply == 0 ? PRECISION : aTotalSupply.mulDivDown(PRECISION, vTotalSupply);
+        return
+            aTotalSupply == 0 || vaultShares == 0 ? PRECISION : aTotalSupply.mulDivDown(PRECISION, vaultShares);
     }
 
     /**

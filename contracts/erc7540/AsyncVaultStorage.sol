@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
+import {VaultAccounting} from "../common/VaultAccounting.sol";
 import {ERC7540_FilledRequest, ERC7540_Request} from "./types/ERC7540Types.sol";
 
 /**
@@ -10,9 +11,6 @@ import {ERC7540_FilledRequest, ERC7540_Request} from "./types/ERC7540Types.sol";
  * The contract which represents a erc7201 Async Vault Storage.
  */
 abstract contract AsyncVaultStorage {
-    // Min reward amount considired in case of small reward
-    uint256 internal constant MIN_REWARD = 1;
-
     /// @custom:storage-location erc7201:hashgraph.vault.BasicVaultStorage
     struct AsyncVaultData {
         // Saves the ERC7540 deposit requests when calling `requestDeposit`
@@ -29,33 +27,12 @@ abstract contract AsyncVaultStorage {
         uint32 unlockDuration;
         // Cliff date expressed in seconds
         uint32 cliff;
-        // Reward tokens
-        address[] rewardTokens;
-        // Info by user
-        mapping(address => UserInfo) userContribution;
-        // Reward info by user
-        mapping(address => RewardsInfo) tokensRewardInfo;
-    }
-
-    // User Info struct
-    struct UserInfo {
-        uint256 sharesAmount;
-        uint256 totalLocked;
-        uint256 totalReleased;
-        uint256 depositLockCheckpoint;
-        mapping(address => uint256) rewardAmountSnapshot;
-        mapping(address => uint256) lastClaimedAmountT;
-        bool exist;
-        // Snapshot of the global `unlockDuration` at the user's first deposit,
-        // so subsequent owner changes to `unlockDuration` cannot retroactively
-        // extend an existing user's lock.
-        uint256 depositLockDuration;
-    }
-
-    // Rewards Info struct
-    struct RewardsInfo {
-        uint256 amount;
-        bool exist;
+        // Reward bookkeeping
+        VaultAccounting.Rewards rewards;
+        // Vesting schedule by user
+        mapping(address user => VaultAccounting.Lock) locks;
+        // Assets of deposit requests whose shares have not been claimed (minted) yet
+        uint256 unclaimedDepositAssets;
     }
 
     // keccak256(abi.encode(uint256(keccak256("hashgraph.vault.AsyncVaultStorage")) - 1)) & ~bytes32(uint256(0xff));
@@ -94,7 +71,4 @@ abstract contract AsyncVaultStorage {
      * @param time The shares lock period.
      */
     event SetSharesLockTime(uint32 time);
-
-    // Using if owner adds reward which exceeds max token amount
-    error MaxRewardTokensAmount();
 }

@@ -98,7 +98,7 @@ function autoCompound() external nonReentrant
 **Process:**
 
 1. Claims all available rewards from the vault
-2. Iterates through all reward tokens
+2. Iterates through all reward tokens, leaving out rewards reserved for individual users (see below)
 3. Swaps reward tokens to underlying asset via Uniswap
 4. Reinvests all obtained assets back into the vault
 5. Emits compounding event with statistics
@@ -108,7 +108,7 @@ function autoCompound() external nonReentrant
 -   Configurable minimum claim threshold
 -   Slippage protection for swaps
 -   Custom swap paths for different tokens
--   Graceful handling of failed swaps
+-   Graceful handling of failed swaps, reported by a `RewardSwapFailed` event
 
 ## 📊 Exchange Rate Mechanism
 
@@ -157,10 +157,18 @@ function claimUserRewards() external nonReentrant
 
 **Process:**
 
-1. Calculates user's proportion of total supply
-2. Claims all vault rewards
-3. Distributes proportional share to user
-4. Transfers rewards to user
+1. Claims all vault rewards
+2. Credits every holder with their proportional share since their last claim
+3. Transfers the caller's share to the caller
+4. Reserves the shares of all other holders
+
+Reserved rewards belong to individual users and are not reinvested by `autoCompound`. Their owner can either claim them or reinvest them:
+
+```solidity
+function compoundUserRewards(address user) external nonReentrant
+```
+
+Swaps the reserved rewards of `user` and mints the matching autocompounder tokens to them. Callable by the user and by the contract owner.
 
 ### User Information Tracking
 

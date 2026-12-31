@@ -15,6 +15,7 @@ interface IRewardsVaultAutoCompounder {
     event TokenSwapped(address indexed fromToken, address indexed toToken, uint256 amountIn, uint256 amountOut);
     event SwapPathUpdated(address indexed rewardToken, address[] newPath);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
     event RewardSwapFailed(address indexed rewardToken, uint256 amount, bytes reason);
     event MinimumClaimThresholdUpdated(uint256 oldThreshold, uint256 newThreshold);
     event MaxSlippageUpdated(uint256 oldSlippage, uint256 newSlippage);

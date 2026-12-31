@@ -62,6 +62,20 @@ contract BuildingFactory is BuildingFactoryStorage, Initializable, OwnableUpgrad
      * @param init BuildingFactoryInit config
      */
     function initialize(BuildingFactoryInit calldata init) public virtual initializer {
+        require(
+            init.nft != address(0) &&
+                init.uniswapRouter != address(0) &&
+                init.uniswapFactory != address(0) &&
+                init.identityFactory != address(0) &&
+                init.trexFactory != address(0) &&
+                init.usdc != address(0) &&
+                init.buildingBeacon != address(0) &&
+                init.treasuryBeacon != address(0) &&
+                init.governanceBeacon != address(0) &&
+                init.upkeeper != address(0),
+            "BuildingFactory: zero address"
+        );
+
         __Ownable_init(msg.sender);
         BuildingFactoryStorageData storage $ = _getBuildingFactoryStorage();
         $.nft = init.nft;
@@ -101,9 +115,9 @@ contract BuildingFactory is BuildingFactoryStorage, Initializable, OwnableUpgrad
         uint256 len = $.buildingsList.length;
         if (offset >= len || limit == 0) return new BuildingDetails[](0);
 
-        uint256 end = offset + limit;
-        if (end > len) end = len;
-        uint256 size = end - offset;
+        // Compared this way round, so that a large `limit` can't overflow
+        uint256 size = len - offset;
+        if (limit < size) size = limit;
         page = new BuildingDetails[](size);
         for (uint256 i = 0; i < size; i++) {
             page[i] = $.buildingsList[offset + i];
@@ -126,6 +140,9 @@ contract BuildingFactory is BuildingFactoryStorage, Initializable, OwnableUpgrad
     function newBuilding(
         NewBuildingDetails calldata details
     ) public virtual returns (BuildingDetails memory buildingDetails) {
+        require(details.tokenMintAmount > 0, "BuildingFactory: zero mint amount");
+        require(details.treasuryReserveAmount > 0, "BuildingFactory: zero reserve amount");
+
         BuildingFactoryStorageData storage $ = _getBuildingFactoryStorage();
 
         address initialOwner = msg.sender; // initial owner is sender

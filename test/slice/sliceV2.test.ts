@@ -669,11 +669,11 @@ describe("SliceV2", function () {
 
             console.log(tx.hash);
 
-            const share = amountToWithdraw / (await slice.totalSupply());
-
+            // Half of the supply is redeemed, so half of the aTokens are paid out
             await expect(tx)
                 .to.emit(slice, "Withdraw")
-                .withArgs(autoCompounder1.target, owner.address, amountToDeposit * share);
+                .withArgs(autoCompounder1.target, owner.address, amountToWithdraw);
+            await expect(tx).to.changeTokenBalance(autoCompounder1, slice, -amountToWithdraw);
         });
 
         it("Should revert if invalid amount to withdraw", async function () {

@@ -50,6 +50,8 @@ contract BuildingGovernance is
 
 ### Proposal Creation
 
+Creating a proposal of any type, including multisig payments, requires votes for at least 1% of the token supply (`proposalThreshold`). Tokens only count once they are delegated, so holders have to call `delegate` on the token first, for example to themselves.
+
 #### Text Proposals
 
 ```solidity
@@ -106,6 +108,7 @@ For smaller payments and routine operations:
 -   **Gnosis Safe**: Integration with Gnosis Safe multisig
 -   **Fast Execution**: No voting period required
 -   **Efficiency**: Reduces gas costs for small payments
+-   **Treasury Access**: `setSafeAddress` grants the Safe access to the treasury and revokes it from the previous Safe
 
 ## 📊 Proposal Types
 
@@ -191,7 +194,7 @@ console.log("Governance deployed to:", governance.target);
 ### Access Control
 
 -   **Owner Only**: Administrative functions and upgrades
--   **Token Holders**: Proposal creation and voting
+-   **Token Holders**: Voting, and proposal creation with at least 1% of the supply
 -   **Multisig**: Small payment execution
 -   **DAO**: Large payment execution
 

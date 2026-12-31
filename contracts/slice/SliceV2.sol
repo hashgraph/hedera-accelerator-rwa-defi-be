@@ -31,9 +31,13 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
     // Constants
     uint256 private constant PRECISION = 1e18;
     uint256 private constant BASIS_POINTS = 10000;
-    uint256 private constant MAX_TOKENS_AMOUNT = 10;
-    /// @dev Maximum age of a Chainlink answer accepted as fresh, in seconds.
-    uint256 private constant PRICE_FRESHNESS = 3 hours;
+    /// @dev Upper bound for maxTokensAmount, keeps rebalance and withdraw within the block gas limit.
+    uint256 private constant MAX_TOKENS_AMOUNT_CAP = 50;
+
+    /// @notice Maximum number of allocations, configurable by the owner.
+    uint256 public maxTokensAmount = 10;
+    /// @notice Maximum age of a Chainlink answer accepted as fresh, in seconds. Configurable by the owner.
+    uint256 public priceFreshness = 3 hours;
 
     // State variables
     string private _metadataUri;
@@ -42,6 +46,13 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
     IUniswapV2Router02 private _uniswapRouter;
     address private _baseToken;
     mapping(address => AggregatorV3Interface) private _priceFeeds;
+
+    /// @notice Emitted when a swap fails during a rebalance. The input token is kept in the fund.
+    event SwapFailed(address indexed tokenIn, address indexed tokenOut, uint256 amountIn, bytes reason);
+    /// @notice Emitted when the position of a removed allocation is converted to the base token.
+    event AllocationLiquidated(address indexed aToken, uint256 aTokenAmount, uint256 baseTokenAmount);
+    event MaxTokensAmountUpdated(uint256 oldAmount, uint256 newAmount);
+    event PriceFreshnessUpdated(uint256 oldFreshness, uint256 newFreshness);
 
     // Rebalance state for gas optimization
     struct RebalanceState {
@@ -152,7 +163,7 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         IERC20(asset).safeTransferFrom(sender, address(this), amount);
 
         // Deposit to AutoCompounder
-        IERC20(asset).approve(aToken, amount);
+        IERC20(asset).forceApprove(aToken, amount);
         aTokenAmount = IRewardsVaultAutoCompounder(aToken).deposit(amount, address(this));
 
         // Mint sTokens to sender
@@ -161,6 +172,8 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         emit Deposit(aToken, sender, amount);
     }
 
+    /// @dev Pays the proportional aTokens (returned in `amounts`, in allocation order) plus the
+    ///      proportional share of base token left over from rebalancing or removed allocations.
     function withdraw(uint256 sTokenAmount) external returns (uint256[] memory amounts) {
         require(sTokenAmount > 0, "Slice: Invalid amount");
         require(sTokenAmount <= balanceOf(msg.sender), "Slice: Insufficient balance");
@@ -173,29 +186,22 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
 
         amounts = new uint256[](_allocations.length);
 
-        if (totalSupply_ == 0) {
-            // If no total supply, return all aTokens proportionally
-            for (uint256 i = 0; i < _allocations.length; i++) {
-                address aToken = _allocations[i].aToken;
-                uint256 balance = IERC20(aToken).balanceOf(address(this));
-                amounts[i] = balance;
-                if (amounts[i] > 0) {
-                    IERC20(aToken).safeTransfer(msg.sender, amounts[i]);
-                    emit Withdraw(aToken, msg.sender, amounts[i]);
-                }
-            }
-        } else {
-            // Calculate proportional withdrawal
-            for (uint256 i = 0; i < _allocations.length; i++) {
-                address aToken = _allocations[i].aToken;
-                uint256 balance = IERC20(aToken).balanceOf(address(this));
-                amounts[i] = (balance * sTokenAmount) / totalSupply_;
+        // Calculate proportional withdrawal
+        for (uint256 i = 0; i < _allocations.length; i++) {
+            address aToken = _allocations[i].aToken;
+            uint256 balance = IERC20(aToken).balanceOf(address(this));
+            amounts[i] = (balance * sTokenAmount) / totalSupply_;
 
-                if (amounts[i] > 0) {
-                    IERC20(aToken).safeTransfer(msg.sender, amounts[i]);
-                    emit Withdraw(aToken, msg.sender, amounts[i]);
-                }
+            if (amounts[i] > 0) {
+                IERC20(aToken).safeTransfer(msg.sender, amounts[i]);
+                emit Withdraw(aToken, msg.sender, amounts[i]);
             }
+        }
+
+        uint256 baseTokenAmount = (IERC20(_baseToken).balanceOf(address(this)) * sTokenAmount) / totalSupply_;
+        if (baseTokenAmount > 0) {
+            IERC20(_baseToken).safeTransfer(msg.sender, baseTokenAmount);
+            emit Withdraw(_baseToken, msg.sender, baseTokenAmount);
         }
     }
 
@@ -208,7 +214,7 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         require(priceFeedAddress != address(0), "Slice: Invalid price feed address");
         require(percentage > 0 && percentage < BASIS_POINTS, "Slice: Invalid allocation percentage");
         require(_allocated + percentage <= BASIS_POINTS, "Slice: Total allocation exceeds 100%");
-        require(_allocations.length < MAX_TOKENS_AMOUNT, "Slice: Allocations limit reached");
+        require(_allocations.length < maxTokensAmount, "Slice: Allocations limit reached");
 
         // Check for existing allocation
         if (getTokenAllocation(aToken).aToken != address(0)) revert AssociatedAllocationExists(aToken);
@@ -248,11 +254,34 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         emit AllocationPercentageChanged(aToken, newPercentage);
     }
 
-    /// @notice Removes an allocation by swap-and-pop, freeing one of the
-    ///         scarce MAX_TOKENS_AMOUNT slots and skipping the asset on rebalance.
+    /// @notice Removes an empty allocation, freeing one of the scarce slots.
+    /// @dev Reverts while the fund still holds the aToken, because holders could no longer
+    ///      withdraw their share of it. Use the overload below to liquidate the position first.
     function removeAllocation(address aToken) external onlyOwner {
-        require(aToken != address(0), "Slice: Invalid aToken address");
+        require(IERC20(aToken).balanceOf(address(this)) == 0, "Slice: Allocation still funded");
+        _removeAllocation(aToken);
+    }
 
+    /// @notice Converts the whole position to the base token, which sToken holders can withdraw
+    ///         pro rata, and removes the allocation.
+    /// @param aToken The aToken to remove
+    /// @param minBaseTokenAmount Minimum amount of base token to receive for the position. Only
+    ///        pass 0 for dust that cannot be swapped.
+    function removeAllocation(address aToken, uint256 minBaseTokenAmount) external onlyOwner {
+        address asset = getTokenAllocation(aToken).asset;
+        _removeAllocation(aToken);
+
+        uint256 balance = IERC20(aToken).balanceOf(address(this));
+        if (balance == 0) return;
+
+        uint256 withdrawn = IRewardsVaultAutoCompounder(aToken).withdraw(balance, address(this));
+        uint256 received = _swapToken(asset, _baseToken, withdrawn);
+        require(received >= minBaseTokenAmount, "Slice: Insufficient base token received");
+
+        emit AllocationLiquidated(aToken, balance, received);
+    }
+
+    function _removeAllocation(address aToken) internal {
         uint256 length = _allocations.length;
         for (uint256 i = 0; i < length; i++) {
             if (_allocations[i].aToken == aToken) {
@@ -266,6 +295,25 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
             }
         }
         revert AllocationNotFound(aToken);
+    }
+
+    /*///////////////////////////////////////////////////////////////
+                        CONFIGURATION LOGIC
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Sets the maximum number of allocations.
+    function setMaxTokensAmount(uint256 newAmount) external onlyOwner {
+        require(newAmount >= _allocations.length && newAmount > 0, "Slice: Limit below current allocations");
+        require(newAmount <= MAX_TOKENS_AMOUNT_CAP, "Slice: Limit too high");
+        emit MaxTokensAmountUpdated(maxTokensAmount, newAmount);
+        maxTokensAmount = newAmount;
+    }
+
+    /// @notice Sets the maximum accepted age of a price. Should match the heartbeat of the feeds.
+    function setPriceFreshness(uint256 newFreshness) external onlyOwner {
+        require(newFreshness > 0 && newFreshness <= 2 days, "Slice: Invalid price freshness");
+        emit PriceFreshnessUpdated(priceFreshness, newFreshness);
+        priceFreshness = newFreshness;
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -343,8 +391,12 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         uint256 withdrawnAmount = _withdrawFromAutocompounder(aToken, aTokenToWithdraw);
         if (withdrawnAmount == 0) return;
 
-        // Swap to base token
-        _swapToken(asset, _baseToken, withdrawnAmount);
+        // Swap to base token. If that is not possible put the assets back to work: withdraw() only
+        // pays out aTokens and base token, so the raw asset must not be left idle in the fund.
+        if (_swapToken(asset, _baseToken, withdrawnAmount) == 0) {
+            IERC20(asset).forceApprove(aToken, withdrawnAmount);
+            IRewardsVaultAutoCompounder(aToken).deposit(withdrawnAmount, address(this));
+        }
     }
 
     function _processDeficitToken(uint256 index, uint256 deficitValue) internal {
@@ -372,7 +424,7 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         if (assetAmount == 0) return;
 
         // Deposit to autocompounder
-        IERC20(asset).approve(aToken, assetAmount);
+        IERC20(asset).forceApprove(aToken, assetAmount);
         IRewardsVaultAutoCompounder(aToken).deposit(assetAmount, address(this));
     }
 
@@ -407,7 +459,7 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         path[0] = tokenIn;
         path[1] = tokenOut;
 
-        IERC20(tokenIn).approve(address(_uniswapRouter), amountIn);
+        IERC20(tokenIn).forceApprove(address(_uniswapRouter), amountIn);
 
         try
             _uniswapRouter.swapExactTokensForTokens(
@@ -419,7 +471,9 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
             )
         returns (uint256[] memory amounts) {
             return amounts[1];
-        } catch {
+        } catch (bytes memory reason) {
+            IERC20(tokenIn).forceApprove(address(_uniswapRouter), 0);
+            emit SwapFailed(tokenIn, tokenOut, amountIn, reason);
             return 0;
         }
     }
@@ -471,7 +525,7 @@ contract SliceV2 is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         require(answer > 0, "Slice: Invalid price");
         require(updatedAt > 0, "Slice: Round not complete");
         require(answeredInRound >= roundId, "Slice: Stale round");
-        require(block.timestamp - updatedAt <= PRICE_FRESHNESS, "Slice: Stale price");
+        require(block.timestamp - updatedAt <= priceFreshness, "Slice: Stale price");
         return answer;
     }
 

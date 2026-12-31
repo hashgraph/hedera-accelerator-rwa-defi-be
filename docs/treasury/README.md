@@ -108,6 +108,14 @@ function addVault(address _vault) public onlyRole(FACTORY_ROLE)
 2. Sets vault for excess fund forwarding
 3. Enables automatic fund forwarding
 
+#### Add Vault Reward
+
+```solidity
+function addVaultReward(address token, uint256 amount) external onlyRole(GOVERNANCE_ROLE)
+```
+
+Distributes a token held by the treasury, other than USDC, to the vault's shareholders. USDC is forwarded automatically once it exceeds the reserve.
+
 ### Role Management
 
 #### Grant Governance Role
@@ -119,6 +127,16 @@ function grantGovernanceRole(address governance) external onlyRole(FACTORY_ROLE)
 **Parameters:**
 
 -   `governance`: Address to grant governance role
+
+#### Revoke Governance Role
+
+```solidity
+function revokeGovernanceRole(address governance) external onlyRole(GOVERNANCE_ROLE)
+```
+
+**Parameters:**
+
+-   `governance`: Address to revoke governance role from
 
 #### Grant Factory Role
 

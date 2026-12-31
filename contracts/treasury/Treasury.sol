@@ -36,6 +36,7 @@ contract Treasury is AccessControlUpgradeable, TreasuryStorage, ITreasury {
     event VaultRemoved(address indexed previousVault);
     event VaultManaged(address indexed vaultAddr, bytes data);
     event ReserveAmountUpdated(address indexed admin, uint256 oldAmount, uint256 newAmount);
+    event VaultRewardAdded(address indexed token, uint256 amount);
     event VaultAdded(address indexed admin, address indexed vault);
     event BusinessAddressUpdated(address indexed previousAddress, address indexed newAddress);
 
@@ -195,6 +196,20 @@ contract Treasury is AccessControlUpgradeable, TreasuryStorage, ITreasury {
         return result;
     }
 
+    /// @notice Distributes a token held by the Treasury to the vault's shareholders.
+    ///         `manageVault` alone cannot do this, because the vault pulls the
+    ///         reward and therefore needs an allowance. USDC is excluded: it is
+    ///         forwarded automatically with respect to the reserve.
+    function addVaultReward(address token, uint256 amount) external onlyRole(GOVERNANCE_ROLE) {
+        TreasuryData storage $ = _getTreasuryStorage();
+        require($.vault != address(0), "Treasury: missing vault");
+        require(token != $.usdc, "Treasury: USDC is forwarded automatically");
+
+        IERC20(token).forceApprove($.vault, amount);
+        IRewards($.vault).addReward(token, amount);
+        emit VaultRewardAdded(token, amount);
+    }
+
     // grant governance role - callable by FACTORY_ROLE during setup, or by an
     // existing GOVERNANCE_ROLE caller (e.g. the Governance contract when
     // wiring a multisig Safe in via setSafeAddress).
@@ -205,6 +220,12 @@ contract Treasury is AccessControlUpgradeable, TreasuryStorage, ITreasury {
         );
         require(governance != address(0), "Invalid governance address");
         _grantRole(GOVERNANCE_ROLE, governance);
+    }
+
+    // revoke governance role - callable by governance itself, e.g. when the
+    // multisig Safe is replaced
+    function revokeGovernanceRole(address governance) external onlyRole(GOVERNANCE_ROLE) {
+        _revokeRole(GOVERNANCE_ROLE, governance);
     }
 
     // grant factory role

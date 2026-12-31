@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity 0.8.24;
 
 abstract contract BuildingFactoryStorage {
     /// @custom:storage-location erc7201:hashgraph.buildings.BuildingFactory

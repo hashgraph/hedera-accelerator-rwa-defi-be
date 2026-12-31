@@ -62,12 +62,22 @@ contract RewardsVault4626 is IERC4626 {
     /// @notice Reward token information mapping
     mapping(address => RewardInfo) public rewardInfo;
 
+    /// @notice Rewards accrued to a user but not paid out yet (user => token => amount)
+    mapping(address => mapping(address => uint256)) public pendingRewards;
+
+    /// @notice Share-weighted average time at which the user's current shares were acquired.
+    ///         Rewards are only payable REWARD_ELIGIBILITY_DELAY after this time.
+    /// @dev Tracked separately from lockTimeStart so that topping up a position restarts the
+    ///      anti-frontrun delay (in proportion to the top-up) without extending the withdrawal lock.
+    mapping(address => uint256) public rewardEligibilityStart;
+
     /*///////////////////////////////////////////////////////////////
                                  EVENTS
     //////////////////////////////////////////////////////////////*/
 
     event RewardAdded(address indexed token, uint256 amount);
     event RewardClaimed(address indexed user, address indexed token, uint256 amount);
+    event RewardForfeited(address indexed user, address indexed token, uint256 amount);
     event RewardTokenRegistered(address indexed token);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
@@ -108,14 +118,16 @@ contract RewardsVault4626 is IERC4626 {
 
         // Calculate shares to mint
         shares = previewDeposit(assets);
+        require(shares > 0, "Zero shares");
 
-        // Update user info
-        _updateUserRewards(receiver);
+        // Settle rewards on the existing balance before it grows
+        _settleRewards(receiver);
 
         // Transfer assets from caller to vault
         require(asset.transferFrom(msg.sender, address(this), assets), "Transfer failed");
 
         // Mint shares to receiver
+        _increaseEligibilityStart(receiver, shares, block.timestamp);
         _mint(receiver, shares);
 
         // Update total assets
@@ -125,7 +137,6 @@ contract RewardsVault4626 is IERC4626 {
         if (!userInfo[receiver].exists) {
             userInfo[receiver].lockTimeStart = block.timestamp;
             userInfo[receiver].exists = true;
-            _initializeUserRewards(receiver);
         }
         // Note: Lock time is NOT reset on subsequent deposits to prevent lock extension attacks
 
@@ -135,16 +146,18 @@ contract RewardsVault4626 is IERC4626 {
     /// @notice Mints shares and returns assets needed
     function mint(uint256 shares, address receiver) public virtual override returns (uint256 assets) {
         require(shares > 0, "Cannot mint 0");
+        require(receiver != address(0), "Invalid receiver");
 
         assets = previewMint(shares);
 
-        // Update user info
-        _updateUserRewards(receiver);
+        // Settle rewards on the existing balance before it grows
+        _settleRewards(receiver);
 
         // Transfer assets from caller to vault
         require(asset.transferFrom(msg.sender, address(this), assets), "Transfer failed");
 
         // Mint shares to receiver
+        _increaseEligibilityStart(receiver, shares, block.timestamp);
         _mint(receiver, shares);
 
         // Update total assets
@@ -154,7 +167,6 @@ contract RewardsVault4626 is IERC4626 {
         if (!userInfo[receiver].exists) {
             userInfo[receiver].lockTimeStart = block.timestamp;
             userInfo[receiver].exists = true;
-            _initializeUserRewards(receiver);
         }
         // Note: Lock time is NOT reset on subsequent deposits to prevent lock extension attacks
 
@@ -180,8 +192,9 @@ contract RewardsVault4626 is IERC4626 {
             }
         }
 
-        // Claim all rewards before withdrawal
-        _claimAllRewards(owner_);
+        // Pay out rewards, or forfeit the part earned by the exiting shares if not eligible yet
+        _settleRewards(owner_);
+        _forfeitUnvestedRewards(owner_, shares, totalSupply - shares);
 
         // Burn shares from owner
         _burn(owner_, shares);
@@ -210,8 +223,9 @@ contract RewardsVault4626 is IERC4626 {
             }
         }
 
-        // Claim all rewards before redemption
-        _claimAllRewards(owner_);
+        // Pay out rewards, or forfeit the part earned by the exiting shares if not eligible yet
+        _settleRewards(owner_);
+        _forfeitUnvestedRewards(owner_, shares, totalSupply - shares);
 
         // Burn shares from owner
         _burn(owner_, shares);
@@ -297,28 +311,21 @@ contract RewardsVault4626 is IERC4626 {
 
     /// @notice Claim all available rewards for the caller
     function claimAllRewards() external {
-        _claimAllRewards(msg.sender);
+        _settleRewards(msg.sender);
     }
 
     /// @notice Claim specific reward tokens
     function claimSpecificsReward(address[] memory tokens) external returns (uint256) {
         for (uint256 i = 0; i < tokens.length; i++) {
-            _claimReward(msg.sender, tokens[i]);
+            _settleReward(msg.sender, tokens[i]);
         }
         return tokens.length;
     }
 
     /// @notice Get claimable reward amount for a specific token
     function getClaimableReward(address user, address token) external view returns (uint256) {
-        if (!rewardInfo[token].exists || balanceOf[user] == 0) return 0;
-
-        // Anti-frontrunning: user must have held shares for minimum delay before claiming rewards
-        if (block.timestamp < userInfo[user].lockTimeStart + REWARD_ELIGIBILITY_DELAY) return 0;
-
-        uint256 amount = rewardInfo[token].amount;
-        uint256 lastClaimed = userInfo[user].lastClaimedAmountPerToken[token];
-
-        return (amount - lastClaimed).mulDivDown(balanceOf[user], 1e18);
+        if (!_isRewardEligible(user)) return 0;
+        return _earned(user, token);
     }
 
     /// @notice Get user's rewards for all reward tokens
@@ -331,19 +338,11 @@ contract RewardsVault4626 is IERC4626 {
         amounts = new uint256[](length);
 
         // Anti-frontrunning: user must have held shares for minimum delay before claiming rewards
-        bool isEligible = block.timestamp >= userInfo[user].lockTimeStart + REWARD_ELIGIBILITY_DELAY;
+        bool isEligible = _isRewardEligible(user);
 
         for (uint256 i = 0; i < length; i++) {
-            address token = rewardTokens[i];
-            tokens[i] = token;
-
-            if (!rewardInfo[token].exists || balanceOf[user] == 0 || !isEligible) {
-                amounts[i] = 0;
-            } else {
-                uint256 amount = rewardInfo[token].amount;
-                uint256 lastClaimed = userInfo[user].lastClaimedAmountPerToken[token];
-                amounts[i] = (amount - lastClaimed).mulDivDown(balanceOf[user], 1e18);
-            }
+            tokens[i] = rewardTokens[i];
+            if (isEligible) amounts[i] = _earned(user, tokens[i]);
         }
     }
 
@@ -354,48 +353,20 @@ contract RewardsVault4626 is IERC4626 {
     /// @notice Transfer shares with proper reward checkpoint synchronization
     /// @dev Overrides ERC20 transfer to prevent lock bypass and reward theft
     function transfer(address to, uint256 amount) public override returns (bool) {
-        require(_isUnlocked(msg.sender), "Shares are locked");
-
-        // Claim sender's rewards before transfer
-        _claimAllRewards(msg.sender);
-
-        // Sync recipient's userInfo before receiving shares
-        _syncOnTransfer(msg.sender, to);
-
-        // Perform the transfer
-        balanceOf[msg.sender] -= amount;
-        unchecked {
-            balanceOf[to] += amount;
-        }
-
-        emit Transfer(msg.sender, to, amount);
+        _transferShares(msg.sender, to, amount);
         return true;
     }
 
     /// @notice Transfer shares from another address with proper reward checkpoint synchronization
     /// @dev Overrides ERC20 transferFrom to prevent lock bypass and reward theft
     function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
-        require(_isUnlocked(from), "Shares are locked");
-
         // Check and update allowance
         uint256 allowed = allowance[from][msg.sender];
         if (allowed != type(uint256).max) {
             allowance[from][msg.sender] = allowed - amount;
         }
 
-        // Claim sender's rewards before transfer
-        _claimAllRewards(from);
-
-        // Sync recipient's userInfo before receiving shares
-        _syncOnTransfer(from, to);
-
-        // Perform the transfer
-        balanceOf[from] -= amount;
-        unchecked {
-            balanceOf[to] += amount;
-        }
-
-        emit Transfer(from, to, amount);
+        _transferShares(from, to, amount);
         return true;
     }
 
@@ -479,64 +450,106 @@ contract RewardsVault4626 is IERC4626 {
         return block.timestamp >= userInfo[user].lockTimeStart + lockPeriod;
     }
 
-    function _updateUserRewards(address user) internal {
-        if (!userInfo[user].exists) return;
+    /// @dev Moves shares between accounts, settling both sides first so that neither can earn
+    ///      rewards that were distributed before it held the shares.
+    function _transferShares(address from, address to, uint256 amount) internal {
+        require(_isUnlocked(from), "Shares are locked");
+        require(to != address(0), "Invalid receiver");
 
-        for (uint256 i = 0; i < rewardTokens.length; i++) {
-            _claimReward(user, rewardTokens[i]);
-        }
-    }
+        _settleRewards(from);
+        _settleRewards(to);
 
-    function _initializeUserRewards(address user) internal {
-        for (uint256 i = 0; i < rewardTokens.length; i++) {
-            address token = rewardTokens[i];
-            userInfo[user].lastClaimedAmountPerToken[token] = rewardInfo[token].amount;
-        }
-    }
-
-    /// @notice Synchronize recipient's userInfo on share transfer
-    /// @dev Initializes reward checkpoints to current state to prevent historical reward theft
-    /// @param from The sender address (used for lock time inheritance)
-    /// @param to The recipient address
-    function _syncOnTransfer(address from, address to) internal {
-        // If recipient doesn't exist, initialize their userInfo
+        // New recipients inherit the sender's lock so that a transfer cannot be used to bypass it
         if (!userInfo[to].exists) {
             userInfo[to].exists = true;
-            // Inherit lock time from sender to prevent lock bypass
-            // Recipient must wait until sender's original lock expires
             userInfo[to].lockTimeStart = userInfo[from].lockTimeStart;
-            // Initialize reward checkpoints to current amounts (no historical rewards)
-            _initializeUserRewards(to);
+        }
+
+        // Exiting early forfeits rewards, no matter whether by withdrawal or by transfer
+        _forfeitUnvestedRewards(from, amount, totalSupply);
+        _increaseEligibilityStart(to, amount, rewardEligibilityStart[from]);
+
+        balanceOf[from] -= amount;
+        unchecked {
+            balanceOf[to] += amount;
+        }
+
+        emit Transfer(from, to, amount);
+    }
+
+    /// @dev Anti-frontrunning: shares must be held for a minimum delay before rewards are payable
+    function _isRewardEligible(address user) internal view returns (bool) {
+        return block.timestamp >= rewardEligibilityStart[user] + REWARD_ELIGIBILITY_DELAY;
+    }
+
+    /// @dev Total unpaid rewards of the user, regardless of eligibility
+    function _earned(address user, address token) internal view returns (uint256) {
+        uint256 delta = rewardInfo[token].amount - userInfo[user].lastClaimedAmountPerToken[token];
+        return pendingRewards[user][token] + delta.mulDivDown(balanceOf[user], 1e18);
+    }
+
+    function _settleRewards(address user) internal {
+        uint256 length = rewardTokens.length;
+        for (uint256 i = 0; i < length; i++) {
+            _settleReward(user, rewardTokens[i]);
+        }
+    }
+
+    /// @dev Accrues rewards and always moves the checkpoint, so that a later balance change can
+    ///      never be applied to past distributions. Pays the rewards out if the user is eligible.
+    function _settleReward(address user, address token) internal {
+        if (!rewardInfo[token].exists) return;
+
+        uint256 reward = _earned(user, token);
+        userInfo[user].lastClaimedAmountPerToken[token] = rewardInfo[token].amount;
+
+        if (reward > 0 && _isRewardEligible(user)) {
+            pendingRewards[user][token] = 0;
+            require(IERC20(token).transfer(user, reward), "Transfer failed");
+            emit RewardClaimed(user, token, reward);
         } else {
-            // Recipient already exists - claim their pending rewards before receiving more shares
-            _claimAllRewards(to);
+            pendingRewards[user][token] = reward;
         }
     }
 
-    function _claimAllRewards(address user) internal {
-        for (uint256 i = 0; i < rewardTokens.length; i++) {
-            _claimReward(user, rewardTokens[i]);
+    /// @dev Shares leaving an account before the eligibility delay has passed give up the rewards
+    ///      they earned; these go to the remaining holders. Must be called after _settleRewards
+    ///      and before the balance change.
+    /// @param supplyAfter Total supply once the shares have moved
+    function _forfeitUnvestedRewards(address user, uint256 shares, uint256 supplyAfter) internal {
+        // With no other holders left nobody was frontrun, so the user keeps the rewards
+        if (supplyAfter == 0 || _isRewardEligible(user)) return;
+
+        uint256 balance = balanceOf[user];
+        require(shares <= balance, "Insufficient balance");
+
+        uint256 length = rewardTokens.length;
+        for (uint256 i = 0; i < length; i++) {
+            address token = rewardTokens[i];
+            uint256 pending = pendingRewards[user][token];
+            if (pending == 0) continue;
+
+            uint256 forfeited = pending.mulDivUp(shares, balance);
+            pendingRewards[user][token] = pending - forfeited;
+            rewardInfo[token].amount += forfeited.mulDivDown(1e18, supplyAfter);
+            emit RewardForfeited(user, token, forfeited);
         }
     }
 
-    function _claimReward(address user, address token) internal {
-        if (!rewardInfo[token].exists || balanceOf[user] == 0) return;
+    /// @dev Re-weights the eligibility start when `shares` acquired at `start` join the balance.
+    ///      Both sides are clamped to the delay window: shares held for a long time must not
+    ///      vouch for freshly deposited ones. Rounding down means dust cannot be used to delay
+    ///      somebody else's rewards.
+    function _increaseEligibilityStart(address user, uint256 shares, uint256 start) internal {
+        uint256 balance = balanceOf[user];
+        if (balance + shares == 0) return;
 
-        // Anti-frontrunning: user must have held shares for minimum delay before claiming rewards
-        if (block.timestamp < userInfo[user].lockTimeStart + REWARD_ELIGIBILITY_DELAY) return;
+        uint256 windowStart = block.timestamp - REWARD_ELIGIBILITY_DELAY;
+        uint256 current = rewardEligibilityStart[user];
+        if (current < windowStart) current = windowStart;
+        if (start < windowStart) start = windowStart;
 
-        uint256 amount = rewardInfo[token].amount;
-        uint256 lastClaimed = userInfo[user].lastClaimedAmountPerToken[token];
-
-        if (amount > lastClaimed) {
-            uint256 reward = (amount - lastClaimed).mulDivDown(balanceOf[user], 1e18);
-
-            if (reward > 0) {
-                userInfo[user].lastClaimedAmountPerToken[token] = amount;
-                require(IERC20(token).transfer(user, reward), "Transfer failed");
-                emit RewardClaimed(user, token, reward);
-            }
-        }
+        rewardEligibilityStart[user] = (current * balance + start * shares) / (balance + shares);
     }
 
     function _addRewardInternal(address token, uint256 amount) internal {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity 0.8.24;
 
 import {RewardsVault4626} from "../RewardsVault4626.sol";
 import {IRewardsVault4626} from "../interfaces/IRewardsVault4626.sol";

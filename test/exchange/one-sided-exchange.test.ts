@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
 import { Block, Signature } from "ethers";
+import { time } from "@nomicfoundation/hardhat-network-helpers";
 import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import { OneSidedExchange } from "../../typechain-types";
 import { ERC20Mock } from "../../typechain-types";
@@ -62,24 +63,21 @@ describe("OneSidedExchange", function() {
     await tokenB.connect(owner).approve(await exchange.getAddress(), liquidity);
     await exchange.connect(owner).deposit(await tokenB.getAddress(), liquidity);
 
-    // estimateTokenReturns requires `priceInterval <= block.timestamp`, so the
-    // configured price's interval must be in the past or now.
-    const priceInterval = 1;
+    // The interval is the end of the price's validity
+    const priceInterval = (await time.latest()) + 3600;
     await exchange.connect(owner).setSellPrice(await tokenA.getAddress(), 2, priceInterval);
     await exchange.connect(owner).setBuyPrice(await tokenB.getAddress(), 2, priceInterval);
 
     // User approves tokenA
     const swapAmount = ethers.parseEther("10");
-    await tokenA.connect(user).approve(await exchange.getAddress(), ethers.parseEther("20"));
+    await tokenA.connect(user).approve(await exchange.getAddress(), swapAmount);
 
     // Execute swap
     await expect(exchange.connect(user).swap(await tokenA.getAddress(), await tokenB.getAddress(), swapAmount))
       .to.emit(exchange, "SwapSuccess");
 
-    // Verify user balances. Post-HAL-05 (squared-price bug fixed):
-    //   tokenASellAmount = swapAmount * sellPrice    = 10 * 2     = 20 tokenA spent
-    //   tokenBBuyAmount  = tokenASellAmount / buyPrice = 20 / 2   = 10 tokenB received
-    expect(await tokenA.balanceOf(userAddress)).to.equal(ethers.parseEther("980"));
+    // Verify user balances: 10 tokenA spent, 10 * 2 / 2 = 10 tokenB received
+    expect(await tokenA.balanceOf(userAddress)).to.equal(ethers.parseEther("990"));
     expect(await tokenB.balanceOf(userAddress)).to.equal(ethers.parseEther("10"));
   });
 
@@ -89,10 +87,9 @@ describe("OneSidedExchange", function() {
     await tokenB.connect(owner).approve(await exchange.getAddress(), liquidity);
     await exchange.connect(owner).deposit(await tokenB.getAddress(), liquidity);
 
-    // Prices need an interval already in the past (price-validity check).
-    const pastPriceInterval = 1;
-    await exchange.connect(owner).setSellPrice(await tokenA.getAddress(), 1, pastPriceInterval);
-    await exchange.connect(owner).setBuyPrice(await tokenB.getAddress(), 1, pastPriceInterval);
+    const priceInterval = (await time.latest()) + 3600;
+    await exchange.connect(owner).setSellPrice(await tokenA.getAddress(), 1, priceInterval);
+    await exchange.connect(owner).setBuyPrice(await tokenB.getAddress(), 1, priceInterval);
 
     // Threshold: post HAL-25 the limit enforces while `block.timestamp <
     // interval` (active window), and post HAL-45 the interval must be in the
@@ -161,8 +158,8 @@ describe("OneSidedExchange", function() {
     await tokenB.connect(owner).approve(await exchange.getAddress(), liquidity);
     await exchange.connect(owner).deposit(await tokenB.getAddress(), liquidity);
 
-    // configure 1:1 pricing (price interval must be <= block.timestamp)
-    const priceInterval = 1;
+    // configure 1:1 pricing
+    const priceInterval = (await time.latest()) + 3600;
     await exchange.connect(owner).setSellPrice(await tokenA.getAddress(), 1, priceInterval);
     await exchange.connect(owner).setBuyPrice(await tokenB.getAddress(), 1, priceInterval);
 

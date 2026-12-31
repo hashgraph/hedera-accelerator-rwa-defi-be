@@ -301,7 +301,8 @@ abstract contract ERC7540 is AsyncVaultStorage, ERC4626, IERC7540 {
      * @dev Returns the max possible amount of assets to withdraw.
      */
     function maxWithdraw(address owner) public view virtual override returns (uint256 assets) {
-        return convertToAssets(maxRedeem(owner));
+        // The amount was fixed when the request was fulfilled, later price changes don't affect it
+        return _getAsyncVaultStorage().claimableRedeemRequest[owner].assets;
     }
 
     /**

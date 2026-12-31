@@ -153,8 +153,8 @@ function setBuyPrice(address token, uint256 amount, uint256 interval) public onl
 **Parameters:**
 
 -   `token`: Token address
--   `amount`: Buy price per token
--   `interval`: Price validity timestamp
+-   `amount`: Buy price per token, an integer in the same unit as the sell prices
+-   `interval`: Timestamp until which the price is valid, must be in the future
 
 ### Set Sell Price
 
@@ -165,8 +165,8 @@ function setSellPrice(address token, uint256 amount, uint256 interval) public on
 **Parameters:**
 
 -   `token`: Token address
--   `amount`: Sell price per token
--   `interval`: Price validity timestamp
+-   `amount`: Sell price per token, an integer in the same unit as the buy prices
+-   `interval`: Timestamp until which the price is valid, must be in the future
 
 ### Set Trading Thresholds
 
@@ -184,7 +184,7 @@ function setThreshold(
 -   `token`: Token address
 -   `maxSellAmount`: Maximum sell amount per interval
 -   `maxBuyAmount`: Maximum buy amount per interval
--   `interval`: Threshold validity timestamp
+-   `interval`: Timestamp until which the limits apply, must be in the future. The traded amounts are counted from this call on
 
 ## 🔍 Query Functions
 
@@ -212,7 +212,7 @@ function estimateTokenReturns(
 **Process:**
 
 1. Validates price existence and validity
-2. Calculates exchange rate
+2. Calculates `amount * sellPrice(tokenA) / buyPrice(tokenB)`
 3. Adjusts for token decimals
 4. Returns estimated amounts
 
@@ -273,7 +273,7 @@ console.log("One-Sided Exchange deployed to:", oneSidedExchange.target);
 ### Trading Limits
 
 -   **Volume Restrictions**: Maximum buy/sell amounts per interval
--   **Time-Based Limits**: Thresholds reset after interval expiration
+-   **Time-Based Limits**: Thresholds apply until the interval expires, `setThreshold` starts a new period
 -   **Decimal Handling**: Proper decimal adjustment for different tokens
 
 ## 🧪 Testing
@@ -324,22 +324,22 @@ await exchange.swap(tokenAAddress, tokenBAddress, ethers.parseEther("100"));
 // Set buy price for token
 await exchange.setBuyPrice(
     tokenAddress,
-    ethers.parseEther("100"), // 100 wei per token
+    ethers.parseEther("100"), // price of 100
     Math.floor(Date.now() / 1000) + 3600, // Valid for 1 hour
 );
 
 // Set sell price for token
 await exchange.setSellPrice(
     tokenAddress,
-    ethers.parseEther("95"), // 95 wei per token
+    ethers.parseEther("95"), // price of 95
     Math.floor(Date.now() / 1000) + 3600, // Valid for 1 hour
 );
 
 // Set trading thresholds
 await exchange.setThreshold(
     tokenAddress,
-    ethers.parseEther("1000"), // Max sell: 1000 tokens
-    ethers.parseEther("1000"), // Max buy: 1000 tokens
+    1000, // Max sell: 1000 tokens, scaled by the token's decimals in the contract
+    1000, // Max buy: 1000 tokens
     Math.floor(Date.now() / 1000) + 86400, // Valid for 24 hours
 );
 ```

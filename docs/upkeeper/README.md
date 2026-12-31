@@ -120,7 +120,7 @@ function executeTasksWithArgs(bytes[] calldata data) external nonReentrant onlyR
 
 **Parameters:**
 
--   `data`: Array of calldata for each task
+-   `data`: Array of calldata, one entry per task in the order of `getTaskList()`. Reverts if the lengths differ
 
 **Process:**
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity 0.8.24;
 
 import {RewardsVaultAutoCompounder} from "../RewardsVaultAutoCompounder.sol";
 import {RewardsVault4626} from "../RewardsVault4626.sol";

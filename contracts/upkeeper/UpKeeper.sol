@@ -65,9 +65,9 @@ contract UpKeeper is AccessControl, ReentrancyGuard, IUpKeeper {
         uint256 len = taskList.length;
         if (offset >= len || limit == 0) return new bytes32[](0);
 
-        uint256 end = offset + limit;
-        if (end > len) end = len;
-        uint256 size = end - offset;
+        // Compared this way round, so that a large `limit` can't overflow
+        uint256 size = len - offset;
+        if (limit < size) size = limit;
         page = new bytes32[](size);
         for (uint256 i = 0; i < size; i++) {
             page[i] = taskList[offset + i];
@@ -174,6 +174,8 @@ contract UpKeeper is AccessControl, ReentrancyGuard, IUpKeeper {
         if (taskList.length == 0) {
             revert TaskNotFound();
         }
+
+        require(data.length == taskList.length, "UpKeeper: data length mismatch");
 
         for (uint256 i = 0; i < taskList.length; i++) {
             bytes32 taskId = taskList[i];

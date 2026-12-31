@@ -238,7 +238,10 @@ describe("getUserReward Functions - Integration Tests", function () {
             const charlieDeposit = ethers.parseEther("200"); // Double the others
             await asset.connect(charlie).approve(await autoCompounder.getAddress(), charlieDeposit);
             await autoCompounder.connect(charlie).deposit(charlieDeposit, charlie.address);
-            
+
+            // The large top-up restarts the autocompounder's eligibility window in the vault.
+            await time.increase(ELIGIBILITY_DELAY);
+
             // Add rewards to underlying vault
             const rewardAmount = ethers.parseEther("120");
             await rewardToken.approve(await vault.getAddress(), rewardAmount);

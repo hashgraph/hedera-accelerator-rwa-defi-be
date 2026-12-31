@@ -206,7 +206,7 @@
 // SPDX-License-Identifier: MIT
 // Contract copy-pasted form OZ and extended
 
-pragma solidity ^0.8.17;
+pragma solidity 0.8.24;
 
 import {ITREXFactoryAts as IFactory} from './IFactory.sol';
 

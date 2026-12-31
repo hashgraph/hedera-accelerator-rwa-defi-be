@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
+import {VaultAccounting} from "../common/VaultAccounting.sol";
+
 /**
  * @title Basic Vault Storage
  * @author Hashgraph
@@ -8,37 +10,12 @@ pragma solidity 0.8.24;
  * The contract which represents a erc7201 Vault Storage.
  */
 abstract contract BasicVaultStorage {
-    // Min reward amount considired in case of small reward
-    uint256 internal constant MIN_REWARD = 1;
-
     /// @custom:storage-location erc7201:hashgraph.vault.BasicVaultStorage
     struct BasicVaultData {
         uint32 unlockDuration;
         uint32 cliff;
-        address[] rewardTokens;
-        mapping(address => UserInfo) userContribution;
-        mapping(address => RewardsInfo) tokensRewardInfo;
-    }
-
-    // User Info struct
-    struct UserInfo {
-        uint256 sharesAmount;
-        uint256 totalLocked;
-        uint256 totalReleased;
-        uint256 depositLockCheckpoint;
-        mapping(address => uint256) rewardAmountSnapshot;
-        mapping(address => uint256) lastClaimedAmountT;
-        bool exist;
-        // Snapshot of the global `unlockDuration` at the user's first deposit,
-        // so subsequent owner changes to `unlockDuration` cannot retroactively
-        // extend an existing user's lock.
-        uint256 depositLockDuration;
-    }
-
-    // Rewards Info struct
-    struct RewardsInfo {
-        uint256 amount;
-        bool exist;
+        VaultAccounting.Rewards rewards;
+        mapping(address user => VaultAccounting.Lock) locks;
     }
 
     // keccak256(abi.encode(uint256(keccak256("hashgraph.vault.BasicVaultStorage")) - 1)) & ~bytes32(uint256(0xff));
@@ -77,7 +54,4 @@ abstract contract BasicVaultStorage {
      * @param time The shares lock period.
      */
     event SetSharesLockTime(uint32 time);
-
-    // Using if owner adds reward which exceeds max token amount
-    error MaxRewardTokensAmount();
 }

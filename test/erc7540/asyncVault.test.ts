@@ -365,15 +365,12 @@ describe("AsyncVault", function () {
             const addRewardTx = await asyncVault.addReward(rewardToken.target, rewardAmount);
             console.log("Reward added: ", addRewardTx.hash);
 
-            // Request redeem
-            const requestRedeemTx = await asyncVault.requestRedeem(amountToWithdraw, owner.address, owner.address);
-
+            // The lock is enforced when the redemption is requested
             await expect(
-                requestRedeemTx
-            ).to.emit(asyncVault, "RedeemRequested")
-                .withArgs(owner.address, owner.address, owner.address, amountToWithdraw);
+                asyncVault.requestRedeem(amountToWithdraw, owner.address, owner.address)
+            ).to.be.revertedWith("AsyncVault: shares are locked");
 
-            // Check revert if shares aren't unlocked
+            // Nothing can be withdrawn without a request
             await expect(
                 asyncVault.withdraw(
                     amountToWithdraw,
@@ -384,6 +381,14 @@ describe("AsyncVault", function () {
 
             // Increase block timestamp to unlock shares
             await time.increase(1100);
+
+            // Request redeem
+            const requestRedeemTx = await asyncVault.requestRedeem(amountToWithdraw, owner.address, owner.address);
+
+            await expect(
+                requestRedeemTx
+            ).to.emit(asyncVault, "RedeemRequested")
+                .withArgs(owner.address, owner.address, owner.address, amountToWithdraw);
 
             // Withdraw
             const withdrawTx = await asyncVault.withdraw(amountToWithdraw, owner.address, owner.address);
@@ -443,6 +448,9 @@ describe("AsyncVault", function () {
                 amountToDeposit,
                 owner
             );
+
+            // Rewards are distributed over minted shares, so the deposit has to be claimed first
+            await asyncVault["deposit(uint256,address)"](amountToDeposit, owner.address);
 
             await rewardToken.approve(asyncVault.target, rewardAmount);
 
@@ -516,7 +524,7 @@ describe("AsyncVault", function () {
                     rewardAmount,
 
                 )
-            ).to.be.revertedWith("AsyncVault: No token staked yet");
+            ).to.be.revertedWith("AsyncVault: No shares minted yet");
         });
 
         it("Should revert if invalid reward token", async function () {

@@ -45,6 +45,9 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
     // Max tokens amount to store
     uint256 private constant MAX_TOKENS_AMOUNT = 10;
 
+    // Maximum age of a Chainlink answer accepted as fresh, in seconds
+    uint256 private constant PRICE_FRESHNESS = 3 hours;
+
     // Slice metadata URI
     string private _metadataUri;
 
@@ -62,9 +65,6 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
 
     // Price oracle
     mapping(address => AggregatorV3Interface) private _priceFeeds;
-
-    // Token balances
-    mapping(address => uint256) private _balances;
 
     // Rebalance payload struct (used for caching calculation data)
     struct RebalancePayload {
@@ -216,10 +216,8 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         IERC20(_asset).safeTransferFrom(_sender, address(this), amount);
 
         // Deposit to AutoCompounder
-        IERC20(_asset).approve(aToken, amount);
+        IERC20(_asset).forceApprove(aToken, amount);
         aTokenAmount = IRewardsVaultAutoCompounder(aToken).deposit(amount, address(this));
-
-        _balances[aToken] += aTokenAmount;
 
         // Mint appropriate sToken amount to sender
         _mint(_sender, aTokenAmount);
@@ -236,24 +234,29 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
 
         address _sender = msg.sender;
 
+        // Cache total supply before burning, otherwise the share would be overstated
+        uint256 supply = totalSupply();
+
         // Burn sToken
         _burn(_sender, sTokenAmount);
 
         amounts = new uint256[](_allocations.length);
 
-        address currentAToken;
-        uint256 currentBalance;
-
         // Calculate proportional assets to return
-        uint256 userShare = (sTokenAmount * decimals()) / totalSupply();
         for (uint256 i = 0; i < _allocations.length; i++) {
-            currentAToken = _allocations[i].aToken;
-            currentBalance = _balances[currentAToken];
+            address currentAToken = _allocations[i].aToken;
 
-            amounts[i] = (currentBalance * userShare) / decimals();
+            amounts[i] = (IERC20(currentAToken).balanceOf(address(this)) * sTokenAmount) / supply;
             IERC20(currentAToken).safeTransfer(_sender, amounts[i]);
 
             emit Withdraw(currentAToken, _sender, amounts[i]);
+        }
+
+        // Pay out the share of base token left over from rebalancing
+        uint256 baseTokenAmount = (IERC20(_baseToken).balanceOf(address(this)) * sTokenAmount) / supply;
+        if (baseTokenAmount > 0) {
+            IERC20(_baseToken).safeTransfer(_sender, baseTokenAmount);
+            emit Withdraw(_baseToken, _sender, baseTokenAmount);
         }
     }
 
@@ -265,10 +268,10 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
      * @dev Adds new aToken allocation.
      * @inheritdoc ISlice
      */
-    function addAllocation(address aToken, address priceFeedAddress, uint16 percentage) external {
+    function addAllocation(address aToken, address priceFeedAddress, uint16 percentage) external onlyOwner {
         require(aToken != address(0), "Slice: Invalid aToken address");
         require(priceFeedAddress != address(0), "Slice: Invalid price feed address");
-        require(percentage != 0 && percentage != BASIS_POINTS, "Slice: Invalid allocation percentage");
+        require(percentage != 0 && percentage < BASIS_POINTS, "Slice: Invalid allocation percentage");
         require(_allocated + percentage <= BASIS_POINTS, "Slice: Total allocation exceeds 100%");
 
         // Check there is no associated allocation
@@ -296,16 +299,21 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
      * @dev Sets new aToken allocation percentage.
      * @inheritdoc ISlice
      */
-    function setAllocationPercentage(address aToken, uint16 newPercentage) external {
+    function setAllocationPercentage(address aToken, uint16 newPercentage) external onlyOwner {
         require(aToken != address(0), "Slice: Invalid aToken address");
-        require(newPercentage != 0 && newPercentage != BASIS_POINTS, "Slice: Invalid percentage");
+        require(newPercentage != 0 && newPercentage < BASIS_POINTS, "Slice: Invalid percentage");
 
         // Check allocation exists
         if (getTokenAllocation(aToken).aToken == address(0)) revert AllocationNotFound(aToken);
 
         for (uint256 i = 0; i < _allocations.length; i++) {
             if (_allocations[i].aToken == aToken) {
+                uint256 newTotal = _allocated - _allocations[i].targetPercentage + newPercentage;
+                require(newTotal <= BASIS_POINTS, "Slice: Total allocation exceeds 100%");
+
+                _allocated = newTotal;
                 _allocations[i].targetPercentage = newPercentage;
+                break;
             }
         }
 
@@ -321,18 +329,18 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
      *
      * @param aToken The address of aToken.
      * @param amountToWithdraw The needed aToken amount to withdraw.
-     * @param exchangeRate The vToken/aToken exchange rate to convert and compare with unlocked underlying amount.
+     * @param exchangeRate The amount of underlying per aToken to convert and compare with unlocked underlying amount.
      * @return withdrawnAmount The withdrawn amount of underlying token.
      */
     function _handleWithdraw(
         address aToken,
         uint256 amountToWithdraw,
         uint256 exchangeRate
-    ) public returns (uint256 withdrawnAmount) {
+    ) internal returns (uint256 withdrawnAmount) {
         address vault = IRewardsVaultAutoCompounder(aToken).vault();
         uint256 maxWithdrawAmount = IERC4626(vault).maxWithdraw(aToken);
 
-        uint256 neededUnderlying = amountToWithdraw.mulDivDown(PRECISION, exchangeRate); // Convert aToken to underlying for checks
+        uint256 neededUnderlying = amountToWithdraw.mulDivDown(exchangeRate, PRECISION); // Convert aToken to underlying for checks
 
         if (maxWithdrawAmount == 0) return 0; // Return 0 if tokens are locked
 
@@ -342,7 +350,7 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
             if (maxWithdrawAmount < neededUnderlying) {
                 return
                     IRewardsVaultAutoCompounder(aToken).withdraw(
-                        maxWithdrawAmount.mulDivDown(exchangeRate, PRECISION),
+                        maxWithdrawAmount.mulDivDown(PRECISION, exchangeRate),
                         address(this)
                     ); // Withdraw max possible amount
             } else {
@@ -352,7 +360,7 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
             if (maxWithdrawAmount < neededUnderlying) {
                 return
                     IRewardsVaultAutoCompounder(aToken).withdraw(
-                        maxWithdrawAmount.mulDivDown(exchangeRate, PRECISION),
+                        maxWithdrawAmount.mulDivDown(PRECISION, exchangeRate),
                         address(this)
                     ); // Withdraw max possible amount
             } else {
@@ -394,7 +402,7 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
             targetUnderlyingAmount = (targetValue * (10 ** IERC20Metadata(asset).decimals())) / underlyingPrice; // Target amount in underlying
 
             // Target amount in aToken
-            aTokenTargetAmount = targetUnderlyingAmount.mulDivDown(aTokenToUnderlyingRate, PRECISION);
+            aTokenTargetAmount = targetUnderlyingAmount.mulDivDown(PRECISION, aTokenToUnderlyingRate);
 
             // Use actual token balance instead of internal tracking to prevent sync issues
             aTokenBalance = IERC20(aToken).balanceOf(address(this));
@@ -408,12 +416,8 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
                     // Swap excess underlying to USDC for next 'buy' trades
                     _tradeForToken(asset, baseToken(), withdrawnUnderlyingAmount);
 
-                    _balances[baseToken()] = IERC20(baseToken()).balanceOf(address(this));
-
-                    // Update internal balance tracking to reflect the withdrawal
                     // Use actual balance after withdrawal to prevent underflow
                     aTokenBalance = IERC20(aToken).balanceOf(address(this));
-                    _balances[aToken] = aTokenBalance;
 
                     payloads[i] = RebalancePayload({
                         aToken: aToken,
@@ -483,7 +487,7 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
             currentExchangeRate = IRewardsVaultAutoCompounder(aToken).exchangeRate();
 
             difference = aTokenTargetAmount - balance;
-            neededUnderlying = difference.mulDivDown(PRECISION, currentExchangeRate);
+            neededUnderlying = difference.mulDivDown(currentExchangeRate, PRECISION);
 
             if (availableReward > 0) {
                 difference > balance
@@ -520,9 +524,8 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
 
             // Reinvest to get aToken (only if we have underlying tokens)
             if (underlyingBalance > 0) {
-                IERC20(asset).approve(aToken, underlyingBalance);
+                IERC20(asset).forceApprove(aToken, underlyingBalance);
                 IRewardsVaultAutoCompounder(aToken).deposit(underlyingBalance, address(this));
-                _balances[aToken] = IERC20(aToken).balanceOf(address(this));
             }
         }
     }
@@ -589,7 +592,7 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
         path[0] = token;
         path[1] = targetToken;
 
-        IERC20(path[0]).approve(uniswapV2Router(), amountIn);
+        IERC20(path[0]).forceApprove(uniswapV2Router(), amountIn);
 
         _uniswapRouter.swapExactTokensForTokens(
             amountIn,
@@ -625,13 +628,12 @@ contract Slice is ISlice, ERC20, ERC20Permit, Ownable, ERC165 {
      * @return The latest answer from the Chainlink data feed
      */
     function getChainlinkDataFeedLatestAnswer(address token) public view returns (int) {
-        (
-            ,
-            /* uint80 roundID */ int answer /* uint startedAt */ /* uint timeStamp */ /* uint80 answeredInRound */,
-            ,
-            ,
-
-        ) = _priceFeeds[token].latestRoundData();
+        (uint80 roundId, int answer, , uint256 updatedAt, uint80 answeredInRound) = _priceFeeds[token]
+            .latestRoundData();
+        require(answer > 0, "Slice: Invalid price");
+        require(updatedAt > 0, "Slice: Round not complete");
+        require(answeredInRound >= roundId, "Slice: Stale round");
+        require(block.timestamp - updatedAt <= PRICE_FRESHNESS, "Slice: Stale price");
         return answer;
     }
 

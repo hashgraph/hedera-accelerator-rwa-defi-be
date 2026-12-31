@@ -66,33 +66,34 @@ function addAllocation(
 3. Configures price feed
 4. Initializes current allocation
 
-#### Remove Asset from Portfolio
+#### Remove Allocation from Portfolio (SliceV2)
 
 ```solidity
-function removeAsset(address asset) external onlyOwner
+function removeAllocation(address aToken) external onlyOwner
+function removeAllocation(address aToken, uint256 minBaseTokenAmount) external onlyOwner
 ```
 
-**Parameters:**
-
--   `asset`: Address of the asset to remove
-
-**Process:**
-
-1. Validates asset exists in portfolio
-2. Withdraws all funds from asset
-3. Removes asset from portfolio
-4. Updates allocations
+The first form only removes an allocation the fund no longer holds and reverts otherwise. The second form withdraws the whole position, swaps it to the base token and then removes the allocation. It reverts if the swap yields less than `minBaseTokenAmount`; pass 0 only for dust that cannot be swapped. sToken holders receive their share of the base token on withdrawal.
 
 #### Update Target Allocation
 
 ```solidity
-function updateTargetAllocation(address asset, uint256 newAllocation) external onlyOwner
+function setAllocationPercentage(address aToken, uint16 newPercentage) external onlyOwner
 ```
 
 **Parameters:**
 
--   `asset`: Address of the asset
--   `newAllocation`: New target allocation percentage
+-   `aToken`: Address of the aToken
+-   `newPercentage`: New target allocation percentage (in basis points). All allocations together cannot exceed 100%
+
+#### Settings (SliceV2)
+
+```solidity
+function setMaxTokensAmount(uint256 newAmount) external onlyOwner // default 10, at most 50
+function setPriceFreshness(uint256 newFreshness) external onlyOwner // default 3 hours, at most 2 days
+```
+
+`priceFreshness` is the maximum age of a Chainlink answer. It should match the heartbeat of the feeds in use, otherwise rebalancing reverts with `Slice: Stale price`.
 
 ### Deposit and Withdrawal
 
@@ -130,14 +131,15 @@ function withdraw(uint256 sTokenAmount) external returns (uint256[] memory amoun
 
 **Returns:**
 
--   `amounts`: Array of amounts received for each asset
+-   `amounts`: Array of aToken amounts received, in allocation order
+
+The share of base token held by the fund is paid out as well. It is not part of `amounts`, but emits its own `Withdraw` event.
 
 **Process:**
 
-1. Calculates asset amount to withdraw
-2. Burns sTokens
-3. Withdraws assets from portfolio
-4. Transfers assets to user
+1. Burns sTokens
+2. Transfers the proportional share of every aToken to the user
+3. Transfers the proportional share of the base token to the user
 
 ### Rebalancing
 

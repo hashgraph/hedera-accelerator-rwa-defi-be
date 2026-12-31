@@ -576,7 +576,7 @@ describe("BasicVault", function () {
                     rewardToken.target,
                     rewardAmount
                 )
-            ).to.be.revertedWith("HederaVault: No token staked yet");
+            ).to.be.revertedWith("HederaVault: No shares minted yet");
         });
 
         it("Should revert if invalid reward token", async function () {

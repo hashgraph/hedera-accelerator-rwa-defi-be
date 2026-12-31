@@ -58,7 +58,7 @@ function deposit(uint256 assets, address receiver) public virtual override retur
 **Process:**
 
 1. Calculates shares to mint
-2. Updates user rewards
+2. Settles the receiver's rewards on the existing balance
 3. Transfers assets from caller
 4. Mints shares to receiver
 5. Sets lock time for new users
@@ -77,7 +77,7 @@ function mint(uint256 shares, address receiver) public virtual override returns 
 **Process:**
 
 1. Calculates assets needed
-2. Updates user rewards
+2. Settles the receiver's rewards on the existing balance
 3. Transfers assets from caller
 4. Mints shares to receiver
 5. Sets lock time for new users
@@ -98,7 +98,7 @@ function withdraw(uint256 assets, address receiver, address owner_) public virtu
 
 1. Validates withdrawal is unlocked
 2. Calculates shares to burn
-3. Claims all rewards
+3. Pays out all rewards, or forfeits them if the shares are not eligible yet
 4. Burns shares
 5. Transfers assets to receiver
 
@@ -118,7 +118,7 @@ function redeem(uint256 shares, address receiver, address owner_) public virtual
 
 1. Validates redemption is unlocked
 2. Calculates assets to return
-3. Claims all rewards
+3. Pays out all rewards, or forfeits them if the shares are not eligible yet
 4. Burns shares
 5. Transfers assets to receiver
 
@@ -173,6 +173,14 @@ function claimSpecificsReward(address[] memory tokens) external returns (uint256
 2. Claims rewards for caller
 3. Returns number of tokens claimed
 
+### Reward Eligibility
+
+Shares have to be held for `REWARD_ELIGIBILITY_DELAY` before their rewards are paid out. This prevents depositing right before a distribution and leaving right after it.
+
+-   Rewards accrue from the first second and are kept in `pendingRewards` until they are payable.
+-   Topping up restarts the delay in proportion to the amount added. The withdrawal lock is not affected.
+-   Withdrawing or transferring shares before the delay has passed forfeits the rewards of these shares to the remaining holders (`RewardForfeited`).
+
 ### Get Claimable Rewards
 
 ```solidity
@@ -211,25 +219,6 @@ function getTimeUntilUnlock(address user) external view returns (uint256)
 -   `user`: User address
 
 **Returns:** Time remaining until unlock
-
-### Unlock and Withdraw
-
-```solidity
-function unlock(uint256 startPosition, uint256 assets) external returns (uint256, uint256, uint256)
-```
-
-**Parameters:**
-
--   `startPosition`: Starting position for reward claiming
--   `assets`: Amount of assets to withdraw
-
-**Process:**
-
-1. Validates user has deposits
-2. Validates unlock period has passed
-3. Claims rewards with pagination
-4. Withdraws assets
-5. Returns unlock information
 
 ## 🚀 Deployment
 
@@ -270,6 +259,15 @@ const vault = await ethers.deployContract("RewardsVault4626", [
 
 console.log("Vault deployed to:", vault.target);
 ```
+
+## 🧱 V1 Vaults (BasicVault and AsyncVault)
+
+Both share their bookkeeping in `contracts/common/VaultAccounting.sol`.
+
+-   Vault shares are not transferable. Rewards and vesting always belong to the account holding the shares, no matter who called the function.
+-   Shares vest linearly over `unlockDuration` once the `cliff` has passed. Both are fixed at the time of the deposit, so `setSharesLockTime` affects new deposits only. Each is limited to 365 days.
+-   A further deposit leaves vested shares withdrawable. The remaining locked shares and the new ones continue on one schedule, averaged by amount.
+-   AsyncVault checks the lock in `requestRedeem`, which only the owner of the shares or an approved operator can call. Requested shares stop earning rewards.
 
 ## 🔒 Security Considerations
 
@@ -359,11 +357,8 @@ const isUnlocked = await vault.isUnlocked(userAddress);
 // Get time until unlock
 const timeUntilUnlock = await vault.getTimeUntilUnlock(userAddress);
 
-// Unlock and withdraw
-const [timestamp, lockStart, lockPeriod] = await vault.unlock(
-    0, // Start position
-    ethers.parseEther("1000"), // Assets to withdraw
-);
+// Withdraw once unlocked, rewards are paid out along with it
+await vault.withdraw(ethers.parseEther("1000"), userAddress, userAddress);
 ```
 
 ### Vault Information

@@ -203,7 +203,7 @@
 
 */
 
-pragma solidity ^0.8.24;
+pragma solidity 0.8.24;
 // SPDX-License-Identifier: BSD-3-Clause-Attribution
 
 import {TRexIResolverProxy as IResolverProxy} from './IResolverProxy.sol';

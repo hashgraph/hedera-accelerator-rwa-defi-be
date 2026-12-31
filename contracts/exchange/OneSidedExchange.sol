@@ -117,7 +117,7 @@ contract OneSidedExchange is ReentrancyGuard, Ownable {
     /// @dev Method that publicaly exposed for a swap between tokenA and tokenB
     /// @param tokenA First token EVM address
     /// @param tokenB Second token EVM address
-    /// @param amount Amount of tokens to swap using tokens rate
+    /// @param amount Amount of tokenA to swap using tokens rate
     function swap(
         address tokenA,
         address tokenB,
@@ -207,6 +207,10 @@ contract OneSidedExchange is ReentrancyGuard, Ownable {
         PriceThreshold memory tokenBThreshold = _thresholds[tokenB];
 
         (uint256 tokenASellAmount, uint256 tokenBBuyAmount) = estimateTokenReturns(tokenA, tokenB, amount);
+        if (tokenBBuyAmount == 0) {
+            revert InvalidAmount("Amount is too small to swap", amount);
+        }
+
         uint256 balanceOfAToken = ERC20(tokenA).balanceOf(trader);
         uint256 balanceOfBToken = ERC20(tokenB).balanceOf(address(this));
 
@@ -251,28 +255,25 @@ contract OneSidedExchange is ReentrancyGuard, Ownable {
     {
         if (_buyPrices[tokenB].interval == 0 || _sellPrices[tokenA].interval == 0) {
             revert NoPriceExists("Sell or buy price for pair not found");
-        } else if (_buyPrices[tokenB].interval > block.timestamp || _sellPrices[tokenA].interval > block.timestamp) {
+        } else if (block.timestamp >= _buyPrices[tokenB].interval || block.timestamp >= _sellPrices[tokenA].interval) {
             revert NoPriceExists("Sell or buy price for pair is not valid");
         }
 
-        uint256 tokenASellAmount = amount * _sellPrices[tokenA].price;
-        uint256 tokenBBuyAmount = (tokenASellAmount / _buyPrices[tokenB].price);
+        // The trader pays exactly `amount` of tokenA and receives tokenB of the same value
+        uint256 tokenBBuyAmount = amount * _sellPrices[tokenA].price;
         uint256 tokenADecimals = ERC20(tokenA).decimals();
         uint256 tokenBDecimals = ERC20(tokenB).decimals();
 
-        if (tokenADecimals != tokenBDecimals) {
-            if (tokenBDecimals > tokenADecimals) {
-                uint256 range = tokenBDecimals - tokenADecimals;
-
-                return (tokenASellAmount, tokenBBuyAmount * (10 ** range));
-            } else {
-                uint256 range = tokenADecimals - tokenBDecimals;
-
-                return (tokenASellAmount, tokenBBuyAmount / (10 ** range));
-            }
+        // Scale up before the division and down after it to keep the precision
+        if (tokenBDecimals > tokenADecimals) {
+            tokenBBuyAmount *= 10 ** (tokenBDecimals - tokenADecimals);
+        }
+        tokenBBuyAmount /= _buyPrices[tokenB].price;
+        if (tokenADecimals > tokenBDecimals) {
+            tokenBBuyAmount /= 10 ** (tokenADecimals - tokenBDecimals);
         }
 
-        return (tokenASellAmount, tokenBBuyAmount);
+        return (amount, tokenBBuyAmount);
     }
 
     /// Set threshold for sell/buy token amounts considering interval
@@ -294,6 +295,9 @@ contract OneSidedExchange is ReentrancyGuard, Ownable {
             maxBuyAmount * (10 ** _decimals),
             interval
         );
+        // The limits count from here, not from the trades of earlier periods
+        _sellAmounts[token] = 0;
+        _buyAmounts[token] = 0;
     }
 
     /// Set buy price for a token considering interval
@@ -305,6 +309,7 @@ contract OneSidedExchange is ReentrancyGuard, Ownable {
         uint256 amount,
         uint256 interval
     ) public onlyOwner isValidAddress(token) isValidAmount(amount) {
+        require(interval > block.timestamp, "Interval must be in the future");
         _buyPrices[token] = Price(amount, interval);
     }
 
@@ -317,6 +322,7 @@ contract OneSidedExchange is ReentrancyGuard, Ownable {
         uint256 amount,
         uint256 interval
     ) public onlyOwner isValidAddress(token) isValidAmount(amount) {
+        require(interval > block.timestamp, "Interval must be in the future");
         _sellPrices[token] = Price(amount, interval);
     }
 }

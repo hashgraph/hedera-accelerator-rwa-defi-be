@@ -18,8 +18,12 @@ interface ITreasury {
     function makePayment(address to, uint256 amount) external;
     // update reserve amount (governance role)
     function setReserveAmount(uint256 newReserveAmount) external;
-    // granv governance role
+    // grant governance role
     function grantGovernanceRole(address governance) external;
+    // revoke governance role
+    function revokeGovernanceRole(address governance) external;
+    // distribute a token other than USDC to the vault's shareholders
+    function addVaultReward(address token, uint256 amount) external;
     // add vault to treasury
     function addVault(address vault) external;
 }

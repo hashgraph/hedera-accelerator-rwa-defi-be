@@ -22,6 +22,9 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
                             STORAGE VARIABLES
     //////////////////////////////////////////////////////////////*/
 
+    /// @dev Scaling factor of the reward-per-share accumulators
+    uint256 private constant REWARD_PRECISION = 1e27;
+
     /// @notice The underlying vault
     RewardsVault4626 public immutable VAULT;
 
@@ -83,6 +86,21 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     /// @notice Custom swap paths for each reward token to asset
     mapping(address => address[]) public swapPaths;
 
+    /// @notice Reward tokens held here that are owed to specific users and must not be compounded
+    mapping(address => uint256) public reservedRewards;
+
+    /// @dev Reward tokens that have been allocated to users at least once
+    address[] private _allocatedTokens;
+
+    /// @dev Cumulative rewards allocated per autocompounder share (token => amount)
+    mapping(address => uint256) private _rewardPerShare;
+
+    /// @dev Accumulator value at the user's last settlement (user => token => amount)
+    mapping(address => mapping(address => uint256)) private _rewardPerSharePaid;
+
+    /// @dev Settled rewards not paid out yet (user => token => amount)
+    mapping(address => mapping(address => uint256)) private _pendingRewards;
+
     /*///////////////////////////////////////////////////////////////
                                 MODIFIERS
     //////////////////////////////////////////////////////////////*/
@@ -136,6 +154,9 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         if (assets == 0) revert InvalidAmount();
         if (receiver == address(0)) revert InvalidReceiver();
 
+        // Compound rewards already earned by the current holders before a new share price is taken
+        if (totalSupply > 0) _autoCompound();
+
         // Calculate shares to mint
         shares = _convertToShares(assets);
         if (shares == 0) revert InvalidAmount();
@@ -165,36 +186,9 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     /// @return assets Amount of assets received
     function withdraw(uint256 shares, address receiver) external nonReentrant returns (uint256 assets) {
         if (shares == 0) revert InvalidAmount();
-        if (shares > balanceOf[msg.sender]) revert InsufficientBalance();
+        if (receiver == address(0)) revert InvalidReceiver();
 
-        // Calculate assets to withdraw
-        assets = _convertToAssets(shares);
-
-        // Calculate vault shares BEFORE burning autocompounder shares
-        uint256 vaultSharesToRedeem = _convertToVaultShares(shares);
-        if (vaultSharesToRedeem == 0) revert InvalidAmount();
-
-        // Burn autocompounder shares
-        _burn(msg.sender, shares);
-
-        // Withdraw from vault and transfer to receiver
-        VAULT.redeem(vaultSharesToRedeem, receiver, address(this));
-
-        // Update user info only if any remaining
-        if (userInfo[msg.sender].totalDeposited > 0) {
-            uint256 remainingShares = balanceOf[msg.sender];
-            if (remainingShares == 0) {
-                userInfo[msg.sender].totalDeposited = 0;
-            } else {
-                uint256 assetsReduction = assets.mulDivDown(
-                    userInfo[msg.sender].totalDeposited,
-                    remainingShares + shares
-                );
-                userInfo[msg.sender].totalDeposited -= assetsReduction;
-            }
-        }
-
-        emit Withdraw(msg.sender, shares, assets);
+        assets = _redeemShares(msg.sender, shares, receiver);
     }
 
     /// @notice Mints exact autocompounder shares
@@ -205,8 +199,11 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         if (shares == 0) revert InvalidAmount();
         if (receiver == address(0)) revert InvalidReceiver();
 
-        // Calculate required assets
-        assets = _convertToAssets(shares);
+        // Compound rewards already earned by the current holders before a new share price is taken
+        if (totalSupply > 0) _autoCompound();
+
+        // Calculate required assets, rounded up in favor of the existing holders
+        assets = totalSupply == 0 ? shares : shares.mulDivUp(totalAssets(), totalSupply);
 
         // Transfer assets from user to this contract
         if (!ASSET.transferFrom(msg.sender, address(this), assets)) revert TransferFailed();
@@ -244,33 +241,26 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
             }
         }
 
+        assets = _redeemShares(owner_, shares, receiver);
+    }
+
+    /// @dev Burns `shares` of `owner_` and sends the underlying assets to `receiver`
+    function _redeemShares(address owner_, uint256 shares, address receiver) internal returns (uint256 assets) {
         if (shares > balanceOf[owner_]) revert InsufficientBalance();
 
-        // Calculate assets to withdraw
-        assets = _convertToAssets(shares);
-
-        // Calculate vault shares to redeem
+        // Calculate vault shares BEFORE burning autocompounder shares
         uint256 vaultSharesToRedeem = _convertToVaultShares(shares);
         if (vaultSharesToRedeem == 0) revert InvalidAmount();
+
+        _reduceTotalDeposited(owner_, shares);
 
         // Burn autocompounder shares
         _burn(owner_, shares);
 
         // Withdraw from vault and transfer to receiver
-        VAULT.redeem(vaultSharesToRedeem, receiver, address(this));
+        assets = VAULT.redeem(vaultSharesToRedeem, receiver, address(this));
 
-        // Update user info
-        if (userInfo[owner_].totalDeposited > 0) {
-            uint256 remainingShares = balanceOf[owner_];
-            if (remainingShares == 0) {
-                userInfo[owner_].totalDeposited = 0;
-            } else {
-                uint256 assetsReduction = assets.mulDivDown(userInfo[owner_].totalDeposited, remainingShares + shares);
-                userInfo[owner_].totalDeposited -= assetsReduction;
-            }
-        }
-
-        emit Withdraw(owner_, assets, shares);
+        emit Withdraw(owner_, shares, assets);
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -279,7 +269,12 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
 
     /// @notice Performs auto-compounding by claiming all rewards and swapping them to asset
     /// @dev This function claims rewards, swaps them via Uniswap, then reinvests in the vault
+    ///      Rewards reserved for individual users by claimUserRewards are left untouched.
     function autoCompound() external nonReentrant {
+        _autoCompound();
+    }
+
+    function _autoCompound() internal {
         // Claim all available rewards for this contract
         VAULT.claimAllRewards();
 
@@ -291,9 +286,9 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
 
         for (uint256 i = 0; i < rewardTokensLength; i++) {
             address rewardToken = VAULT.rewardTokens(i);
-            uint256 rewardBalance = IERC20(rewardToken).balanceOf(address(this));
+            uint256 rewardBalance = _unallocatedRewards(rewardToken);
 
-            if (rewardBalance >= minimumClaimThreshold) {
+            if (rewardBalance > 0 && rewardBalance >= minimumClaimThreshold) {
                 uint256 assetsObtained;
 
                 // If reward token is already the vault's asset, no swap needed
@@ -321,30 +316,73 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     }
 
     /// @notice Allows users to claim their rewards proportionally
-    /// @dev Claims all reward token types and distributes them proportionally
+    /// @dev Everything harvested so far is allocated to all holders pro rata. The caller is paid
+    ///      right away; the shares of the other holders are reserved for them, so claiming twice
+    ///      pays nothing and autoCompound cannot hand a claimer a second cut.
     function claimUserRewards() external nonReentrant {
-        uint256 userShares = balanceOf[msg.sender];
-        if (userShares == 0) revert InvalidAmount();
-
-        // Calculate user's proportion
-        uint256 userProportion = userShares.mulDivDown(1e18, totalSupply);
-
-        // Claim all vault rewards
         VAULT.claimAllRewards();
 
-        // Distribute all reward tokens proportionally
+        // Allocate all harvested reward tokens proportionally
         uint256 rewardTokensLength = VAULT.getRewardTokensLength();
         for (uint256 i = 0; i < rewardTokensLength; i++) {
-            address rewardToken = VAULT.rewardTokens(i);
-            uint256 rewardBalance = IERC20(rewardToken).balanceOf(address(this));
-            if (rewardBalance > 0) {
-                uint256 userReward = rewardBalance.mulDivDown(userProportion, 1e18);
-                if (userReward > 0) {
-                    if (!IERC20(rewardToken).transfer(msg.sender, userReward)) revert TransferFailed();
-                    emit RewardsClaimed(msg.sender, rewardToken, userReward);
-                }
-            }
+            _allocateRewards(VAULT.rewardTokens(i));
         }
+
+        _settleRewards(msg.sender);
+
+        bool claimed;
+        uint256 length = _allocatedTokens.length;
+        for (uint256 i = 0; i < length; i++) {
+            address rewardToken = _allocatedTokens[i];
+            uint256 userReward = _pendingRewards[msg.sender][rewardToken];
+            if (userReward == 0) continue;
+
+            claimed = true;
+            _pendingRewards[msg.sender][rewardToken] = 0;
+            reservedRewards[rewardToken] -= userReward;
+            if (!IERC20(rewardToken).transfer(msg.sender, userReward)) revert TransferFailed();
+            emit RewardsClaimed(msg.sender, rewardToken, userReward);
+        }
+
+        if (!claimed && balanceOf[msg.sender] == 0) revert InvalidAmount();
+    }
+
+    /// @notice Compounds the rewards reserved for `user` into additional shares for that user
+    /// @dev Lets holders that never claim (e.g. a Slice) still have their reserved rewards
+    ///      reinvested. Restricted to the user and the owner because the swap has slippage.
+    /// @return shares Number of autocompounder shares minted to the user
+    function compoundUserRewards(address user) external nonReentrant returns (uint256 shares) {
+        if (msg.sender != user && msg.sender != owner) revert NotOwner();
+
+        // Same as in deposit: the new shares must not take part in rewards earned before
+        if (totalSupply > 0) _autoCompound();
+        _settleRewards(user);
+
+        uint256 assets;
+        uint256 length = _allocatedTokens.length;
+        for (uint256 i = 0; i < length; i++) {
+            address rewardToken = _allocatedTokens[i];
+            uint256 userReward = _pendingRewards[user][rewardToken];
+            if (userReward == 0) continue;
+
+            uint256 assetsObtained = _swapRewardToAsset(rewardToken, userReward);
+            if (assetsObtained == 0) continue; // Stays claimable
+
+            _pendingRewards[user][rewardToken] = 0;
+            reservedRewards[rewardToken] -= userReward;
+            assets += assetsObtained;
+        }
+
+        shares = _convertToShares(assets);
+        if (shares == 0) revert InvalidAmount();
+
+        IERC20Compat(address(ASSET)).forceApprove(address(VAULT), assets);
+        VAULT.deposit(assets, address(this));
+
+        _mint(user, shares);
+        userInfo[user].totalDeposited += assets;
+
+        emit Deposit(user, assets, shares);
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -386,31 +424,29 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     /// @return amounts Array of claimable reward amounts corresponding to each token (user's proportional share)
     function getUserReward(address user) external view returns (address[] memory tokens, uint256[] memory amounts) {
         uint256 userShares = balanceOf[user];
-        
-        // If user has no shares, return empty arrays
-        if (userShares == 0 || totalSupply == 0) {
-            tokens = new address[](0);
-            amounts = new uint256[](0);
-            return (tokens, amounts);
-        }
-
-        // Calculate user's proportion of total supply
-        uint256 userProportion = userShares.mulDivDown(1e18, totalSupply);
 
         // Get rewards from the underlying vault for this autocompounder contract
         (address[] memory vaultTokens, uint256[] memory vaultAmounts) = VAULT.getUserReward(address(this));
 
         uint256 length = vaultTokens.length;
-        tokens = new address[](length);
+        uint256 total;
         amounts = new uint256[](length);
 
-        // Calculate user's proportional share of each reward token
         for (uint256 i = 0; i < length; i++) {
-            tokens[i] = vaultTokens[i];
-            
-            // User gets their proportional share of the autocompounder's rewards
-            amounts[i] = vaultAmounts[i].mulDivDown(userProportion, 1e18);
+            // Rewards already allocated to the user...
+            amounts[i] = _earned(user, vaultTokens[i]);
+
+            // ...plus the proportional share of what has not been allocated yet
+            if (userShares > 0) {
+                uint256 unallocated = vaultAmounts[i] + _unallocatedRewards(vaultTokens[i]);
+                amounts[i] += unallocated.mulDivDown(userShares, totalSupply);
+            }
+            total += amounts[i];
         }
+
+        // If user has no shares and nothing left to claim, return empty arrays
+        if (userShares == 0 && total == 0) return (new address[](0), new uint256[](0));
+        tokens = vaultTokens;
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -433,13 +469,56 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
         return autocompounderShares.mulDivDown(vaultBalance, totalSupply);
     }
 
+    /// @dev Reward tokens held by this contract that are not reserved for a specific user
+    function _unallocatedRewards(address rewardToken) internal view returns (uint256) {
+        return IERC20(rewardToken).balanceOf(address(this)) - reservedRewards[rewardToken];
+    }
+
+    /// @dev Allocates all unreserved rewards of a token to the current holders
+    function _allocateRewards(address rewardToken) internal {
+        if (totalSupply == 0) return;
+
+        uint256 perShare = _unallocatedRewards(rewardToken).mulDivDown(REWARD_PRECISION, totalSupply);
+        if (perShare == 0) return;
+
+        if (_rewardPerShare[rewardToken] == 0) _allocatedTokens.push(rewardToken);
+        _rewardPerShare[rewardToken] += perShare;
+        // Rounded up (never above what is held) so the reserve always covers the sum of all claims
+        reservedRewards[rewardToken] += perShare.mulDivUp(totalSupply, REWARD_PRECISION);
+    }
+
+    /// @dev Rewards allocated to the user but not paid out yet
+    function _earned(address user, address rewardToken) internal view returns (uint256) {
+        uint256 delta = _rewardPerShare[rewardToken] - _rewardPerSharePaid[user][rewardToken];
+        return _pendingRewards[user][rewardToken] + delta.mulDivDown(balanceOf[user], REWARD_PRECISION);
+    }
+
+    /// @dev Locks in the user's allocated rewards. Must run before every balance change.
+    function _settleRewards(address user) internal {
+        uint256 length = _allocatedTokens.length;
+        for (uint256 i = 0; i < length; i++) {
+            address rewardToken = _allocatedTokens[i];
+            _pendingRewards[user][rewardToken] = _earned(user, rewardToken);
+            _rewardPerSharePaid[user][rewardToken] = _rewardPerShare[rewardToken];
+        }
+    }
+
+    /// @dev Reduces the tracked deposits in proportion to the shares leaving the account.
+    ///      Must run before the balance change.
+    function _reduceTotalDeposited(address user, uint256 shares) internal returns (uint256 reduction) {
+        reduction = userInfo[user].totalDeposited.mulDivDown(shares, balanceOf[user]);
+        userInfo[user].totalDeposited -= reduction;
+    }
+
     function _mint(address to, uint256 amount) internal {
+        _settleRewards(to);
         totalSupply += amount;
         balanceOf[to] += amount;
         emit Transfer(address(0), to, amount);
     }
 
     function _burn(address from, uint256 amount) internal {
+        _settleRewards(from);
         balanceOf[from] -= amount;
         totalSupply -= amount;
         emit Transfer(from, address(0), amount);
@@ -462,12 +541,18 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
             return 0;
         }
 
+        // Calculate minimum expected amount with slippage. A token without liquidity must not
+        // block the others, so a failing quote is treated like a failing swap.
+        uint256 amountOutMin;
+        try UNISWAP_ROUTER.getAmountsOut(amount, path) returns (uint256[] memory amountsOut) {
+            amountOutMin = (amountsOut[amountsOut.length - 1] * (10000 - maxSlippage)) / 10000;
+        } catch (bytes memory reason) {
+            emit RewardSwapFailed(rewardToken, amount, reason);
+            return 0;
+        }
+
         // Approve token for Uniswap router
         IERC20Compat(rewardToken).forceApprove(address(UNISWAP_ROUTER), amount);
-
-        // Calculate minimum expected amount with slippage
-        uint256[] memory amountsOut = UNISWAP_ROUTER.getAmountsOut(amount, path);
-        uint256 amountOutMin = (amountsOut[amountsOut.length - 1] * (10000 - maxSlippage)) / 10000;
 
         try
             UNISWAP_ROUTER.swapExactTokensForTokens(
@@ -485,6 +570,7 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
             // visible instead of silently growing. The reward token stays in
             // this contract and can be retried on the next autoCompound.
             assetsObtained = 0;
+            IERC20Compat(rewardToken).forceApprove(address(UNISWAP_ROUTER), 0);
             emit RewardSwapFailed(rewardToken, amount, reason);
         }
     }
@@ -515,12 +601,40 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
                             ERC20 FUNCTIONS
     //////////////////////////////////////////////////////////////*/
 
-    function transfer(address, uint256) external pure override returns (bool) {
-        revert("AutoCompounder: transfers disabled");
+    function transfer(address to, uint256 amount) external override nonReentrant returns (bool) {
+        _transfer(msg.sender, to, amount);
+        return true;
     }
 
-    function transferFrom(address, address, uint256) external pure override returns (bool) {
-        revert("AutoCompounder: transfers disabled");
+    function transferFrom(address from, address to, uint256 amount) external override nonReentrant returns (bool) {
+        uint256 allowed = allowance[from][msg.sender];
+        if (allowed != type(uint256).max) {
+            allowance[from][msg.sender] = allowed - amount;
+        }
+        _transfer(from, to, amount);
+        return true;
+    }
+
+    /// @dev Moves shares together with the matching part of totalDeposited. Rewards allocated so
+    ///      far stay with the sender.
+    function _transfer(address from, address to, uint256 amount) internal {
+        if (to == address(0)) revert InvalidReceiver();
+        if (amount > balanceOf[from]) revert InsufficientBalance();
+
+        _settleRewards(from);
+        _settleRewards(to);
+
+        if (amount > 0) {
+            uint256 movedDeposit = _reduceTotalDeposited(from, amount);
+            userInfo[to].totalDeposited += movedDeposit;
+            if (userInfo[to].depositTimestamp == 0) {
+                userInfo[to].depositTimestamp = block.timestamp;
+            }
+        }
+
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(from, to, amount);
     }
 
     function approve(address spender, uint256 amount) external override returns (bool) {
@@ -608,6 +722,7 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     function transferOwnership(address newOwner) external onlyOwner {
         if (newOwner == address(0)) revert InvalidNewOwner();
         pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
     }
 
     /// @notice Step 2 of the ownership transfer. Must be called by the
@@ -621,7 +736,9 @@ contract RewardsVaultAutoCompounder is IERC20, ReentrancyGuard, IRewardsVaultAut
     }
 
     /// @notice Emergency function to recover stuck tokens
+    /// @dev Cannot touch rewards that are reserved for users
     function emergencyWithdraw(address token, uint256 amount) external onlyOwner {
+        if (amount > _unallocatedRewards(token)) revert InsufficientBalance();
         if (!IERC20(token).transfer(owner, amount)) revert TransferFailed();
     }
 

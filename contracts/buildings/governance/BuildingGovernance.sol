@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Compatible with OpenZeppelin Contracts ^5.0.0
-pragma solidity ^0.8.22;
+pragma solidity 0.8.24;
 
 import {GovernorUpgradeable} from "@openzeppelin/contracts-upgradeable/governance/GovernorUpgradeable.sol";
 import {GovernorCountingSimpleUpgradeable} from "@openzeppelin/contracts-upgradeable/governance/extensions/GovernorCountingSimpleUpgradeable.sol";
 import {GovernorVotesUpgradeable} from "@openzeppelin/contracts-upgradeable/governance/extensions/GovernorVotesUpgradeable.sol";
 import {GovernorVotesQuorumFractionUpgradeable} from "@openzeppelin/contracts-upgradeable/governance/extensions/GovernorVotesQuorumFractionUpgradeable.sol";
 import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
@@ -115,6 +116,8 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
     function _createMultisigPaymentProposal(uint256 amount, address to, string memory description) internal returns (uint256 proposalId) {
         BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
         
+        _checkProposalThreshold();
+
         // Generate a unique proposal ID for multisig proposals
         proposalId = uint256(keccak256(abi.encodePacked(
             block.timestamp,
@@ -360,16 +363,19 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         return 3600; // 1 hour voting period
     }
 
-    // Kept at zero because the Hedera-specific `_getVotes` fallback returns 0
-    // on `getPastVotes` reverts, which would lock all addresses out of a
-    // non-zero past-vote threshold. The anti-spam check is enforced via a
-    // current-balance guard in the `propose` override below instead.
-    function proposalThreshold() public pure override returns (uint256) {
-        return 0;
+    // Anti-spam: creating a proposal takes 1% of the token supply in voting power
+    function proposalThreshold() public view override returns (uint256) {
+        uint256 threshold = IERC20(address(token())).totalSupply() / 100;
+        return threshold == 0 ? 1 : threshold;
     }
 
-    /// @dev Anti-spam: proposers must hold voting power at propose time.
-    error NoVotingPower();
+    // Checks the current votes of the proposer. The Governor would check the past votes, but on
+    // Hedera that lookup can fail and `_getVotes` then returns 0, which would lock everybody out.
+    function _checkProposalThreshold() internal view {
+        uint256 votes = token().getVotes(msg.sender);
+        uint256 threshold = proposalThreshold();
+        if (votes < threshold) revert GovernorInsufficientProposerVotes(msg.sender, votes, threshold);
+    }
 
     function propose(
         address[] memory targets,
@@ -377,13 +383,16 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         bytes[] memory calldatas,
         string memory description
     ) public override(GovernorUpgradeable) returns (uint256) {
-        if (token().getVotes(msg.sender) == 0) revert NoVotingPower();
-        return super.propose(targets, values, calldatas, description);
+        if (!_isValidDescriptionForProposer(msg.sender, description)) {
+            revert GovernorRestrictedProposer(msg.sender);
+        }
+        _checkProposalThreshold();
+        return _propose(targets, values, calldatas, description, msg.sender);
     }
 
     // Override _getVotes to handle Hedera's timestamp-based clock issues
     // This prevents "ERC20Votes: future lookup" errors by catching the error
-    // and returning 0 votes instead, which is fine since proposalThreshold is 0
+    // and returning 0 votes instead
     function _getVotes(
         address account,
         uint256 timepoint,
@@ -392,8 +401,6 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
         try IVotes(address(token())).getPastVotes(account, timepoint) returns (uint256 votes) {
             return votes;
         } catch {
-            // If getPastVotes fails due to "future lookup", return 0
-            // This is safe because proposalThreshold is 0, so anyone can propose
             return 0;
         }
     }
@@ -476,7 +483,12 @@ contract BuildingGovernance is Initializable, GovernorUpgradeable, GovernorCount
 
     function setSafeAddress(address safeAddress) external onlyOwner {
         BuildingGovernanceData storage $ = _getBuildingGovernanceStorage();
+        address previousSafe = $.safeAddress;
         $.safeAddress = safeAddress;
+        // A replaced Safe must not keep its access to the Treasury
+        if (previousSafe != address(0) && previousSafe != safeAddress && $.treasury != address(0)) {
+            ITreasury($.treasury).revokeGovernanceRole(previousSafe);
+        }
         // Multisig payment proposals execute via the Safe and call back into
         // Treasury.makePayment, which is gated by GOVERNANCE_ROLE. Grant the
         // Safe that role here so multisig governance is actually executable.
