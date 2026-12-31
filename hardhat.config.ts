@@ -48,6 +48,8 @@ const config: HardhatUserConfig = {
       accounts: [PRIVATE_KEY],
     },
     hardhat: {
+      // Later hardforks cap the gas of a transaction, which Hedera doesn't
+      hardfork: "cancun",
       blockGasLimit: 9999999999999,
       gas: 30000000,
       allowUnlimitedContractSize: true,
